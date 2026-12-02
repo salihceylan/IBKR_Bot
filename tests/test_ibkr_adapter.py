@@ -364,3 +364,21 @@ def test_fractional_unsupported_fails_closed_and_schedule_checks(tmp_path: Path)
         assert normal.is_trading_day is True and normal.is_early_close is False and normal.close_et == "16:00"
     finally:
         ledger.close()
+
+
+def test_unfinished_today_daily_bar_is_dropped_during_open_session(tmp_path: Path):
+    tr = FakeIBKRTransport()
+    # fixed_now in _make_broker is 2026-12-02 11:00 ET (session open -> 2026-12-02 bar is unfinished!)
+    idx = pd.to_datetime(["2026-11-30", "2026-12-01", "2026-12-02"])
+    tr.bars["SPY"] = pd.DataFrame(
+        {"open": [730, 735, 739], "high": [736, 740, 742], "low": [729, 733, 737], "close": [735, 738, 740], "volume": [100, 100, 50]},
+        index=idx,
+    )
+    broker, _, ledger = _make_broker(tmp_path, read_only=True, transport=tr)
+    try:
+        broker.connect()
+        df = broker.get_historical_bars("SPY", timeframe="1Day", limit=270)
+        assert len(df) == 2
+        assert str(df.index[-1])[:10] == "2026-12-01"
+    finally:
+        ledger.close()

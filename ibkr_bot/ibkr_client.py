@@ -109,6 +109,15 @@ class IBKRTransportProtocol(Protocol):
     """Low-level Gateway transport contract (real `ibapi` or offline test fake)."""
 
     def connect(self, host: str, port: int, client_id: int, timeout: float = 10.0) -> tuple[set[str], int]: ...
+    @staticmethod
+    def _safe_run(client) -> None:
+        try:
+            client.run()
+        except TypeError:
+            # ibapi 10.50.1 may see serverVersion()==None during disconnect teardown
+            if client.isConnected():
+                raise
+
     def disconnect(self) -> None: ...
     def is_connected(self) -> bool: ...
     def set_market_data_type(self, data_type: int) -> None: ...
@@ -363,7 +372,7 @@ class TwsApiTransport:
         client.connect(host, int(port), int(client_id))
         if not client.isConnected():
             raise BrokerError(f"Could not connect to IB Gateway at {host}:{port}")
-        reader = threading.Thread(target=client.run, daemon=True, name="ibkr-tws-reader")
+        reader = threading.Thread(target=self._safe_run, args=(client,), daemon=True, name="ibkr-tws-reader")
         reader.start()
         if not handshake_done.wait(timeout) or ready_state["next_id"] is None or ready_state["accounts"] is None:
             client.disconnect()
@@ -371,6 +380,15 @@ class TwsApiTransport:
         self._client = client
         self._reader = reader
         return set(ready_state["accounts"]), int(ready_state["next_id"])
+
+    @staticmethod
+    def _safe_run(client) -> None:
+        try:
+            client.run()
+        except TypeError:
+            # ibapi 10.50.1 may see serverVersion()==None during disconnect teardown
+            if client.isConnected():
+                raise
 
     def disconnect(self) -> None:
         if self._client is not None:
@@ -601,6 +619,15 @@ class IBKRBroker:
         self.transport.set_market_data_type(self.cfg.market_data_type)
         return self.reconcile()
 
+    @staticmethod
+    def _safe_run(client) -> None:
+        try:
+            client.run()
+        except TypeError:
+            # ibapi 10.50.1 may see serverVersion()==None during disconnect teardown
+            if client.isConnected():
+                raise
+
     def disconnect(self) -> None:
         self.transport.disconnect()
         self.readiness.mark_disconnected("Manual disconnect")
@@ -795,9 +822,36 @@ class IBKRBroker:
             self._contracts[clean] = spec
         return self._contracts[clean]
 
+    def _drop_unfinished_daily_bar(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Drop today's in-progress daily bar before US session close (completed-bar parity)."""
+        if df is None or df.empty:
+            return df
+        now_et = self._now().astimezone(MARKET_TZ)
+        today_et = now_et.date()
+        session = self.get_session(today_et)
+        close_t = (
+            EARLY_CLOSE_ET
+            if (session is not None and session.is_early_close)
+            else NORMAL_CLOSE_ET
+        )
+        if now_et.time() >= close_t:
+            return df
+        try:
+            last_idx = df.index[-1]
+            last_day = last_idx.date() if hasattr(last_idx, "date") else date.fromisoformat(str(last_idx)[:10])
+        except Exception:
+            return df
+        if last_day >= today_et:
+            return df.iloc[:-1]
+        return df
+
     def get_historical_bars(self, symbol: str, timeframe: str = "1Day", limit: int = 270) -> pd.DataFrame:
         contract = self.resolve_contract(symbol)
-        df = self.transport.fetch_historical_bars(contract, timeframe, int(limit))
+        # Request 1 extra bar for 1Day so dropping today's unfinished bar still leaves `limit` completed bars
+        req_limit = int(limit) + 1 if timeframe == "1Day" else int(limit)
+        df = self.transport.fetch_historical_bars(contract, timeframe, req_limit)
+        if df is not None and not df.empty and timeframe == "1Day":
+            df = self._drop_unfinished_daily_bar(df).tail(int(limit))
         if df is not None and not df.empty:
             self.readiness.mark_data_fresh(self._now())
         return df

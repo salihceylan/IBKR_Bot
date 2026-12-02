@@ -39,12 +39,20 @@ def check_paper_account(expected: str) -> None:
         def connectionClosed(self):
             self.done.set()
 
+    def _safe_run() -> None:
+        try:
+            client.run()
+        except TypeError:
+            # ibapi 10.50.1 may reset serverVersion() to None while reader thread unwinds on disconnect
+            if client.isConnected():
+                raise
+
     client = Probe()
     try:
         client.connect("127.0.0.1", 4002, clientId=71)
         if not client.isConnected():
             raise RuntimeError("Paper Gateway unavailable")
-        reader = threading.Thread(target=client.run, daemon=True)
+        reader = threading.Thread(target=_safe_run, daemon=True)
         reader.start()
         if not client.done.wait(10) or not client.ready or not client.isConnected():
             raise RuntimeError("Paper Gateway handshake incomplete")
