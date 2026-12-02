@@ -1,0 +1,22 @@
+[Unit]
+Description=IBKR Paper Telegram monitor
+After=network-online.target
+ConditionFileNotEmpty=/home/salihceylan/IBKR_bot/.env
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+User=salihceylan
+WorkingDirectory=/home/salihceylan/IBKR_bot
+EnvironmentFile=/home/salihceylan/IBKR_bot/.env
+ExecStart=/home/salihceylan/IBKR_bot/.venv/bin/python -m ibkr_bot.telegram
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
