@@ -49,6 +49,10 @@ def test_default_paper_config_is_valid_and_read_only(tmp_path: Path):
     assert cfg.port == DEFAULT_PAPER_PORT
     assert cfg.data_dir == tmp_path / "data" / "ibkr_paper_DU1234567"
 
+    # Also accept modern DUR-prefixed IBKR Paper accounts
+    cfg_dur = Config.from_env(_paper_env(IBKR_ACCOUNT="DUR123456"), runtime_root=tmp_path)
+    assert cfg_dur.validate() == []
+
 
 def test_paper_live_port_and_account_mismatch_rejected(tmp_path: Path):
     # Paper mode with Live port

@@ -62,7 +62,7 @@ DEFAULT_CASH_PARKING_SYMBOL = cash_parking.DEFAULT_SYMBOL
 DEFAULT_CASH_PARKING_MIN_PCT = cash_parking.DEFAULT_MIN_PCT
 DEFAULT_CASH_PARKING_AFTER_ET = cash_parking.DEFAULT_AFTER_ET
 
-_PAPER_ACCOUNT_RE = re.compile(r"DU[0-9]+")
+_PAPER_ACCOUNT_RE = re.compile(r"DU[A-Z]?[0-9]+")
 _LIVE_ACCOUNT_RE = re.compile(r"[A-Z][0-9]+")
 _CHAT_ID_RE = re.compile(r"[1-9][0-9]*")
 _FLAG_ON_VALUES = frozenset({"true", "on", "1", "yes"})

@@ -9,8 +9,8 @@ import threading
 
 
 def check_paper_account(expected: str) -> None:
-    if not re.fullmatch(r"DU[0-9]+", expected):
-        raise ValueError("IBKR_PAPER_ACCOUNT must identify a DU paper account")
+    if not re.fullmatch(r"DU[A-Z]?[0-9]+", expected):
+        raise ValueError("IBKR_PAPER_ACCOUNT must identify a DU/DUR paper account")
     try:
         from ibapi.client import EClient
         from ibapi.wrapper import EWrapper
