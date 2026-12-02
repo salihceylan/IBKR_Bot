@@ -75,6 +75,17 @@ Aşağıdaki kalemler IBKR Client Portal'dan doğrulanıp doldurulduğunda Aşam
 | ABD Hisse & ETF işlem izni | Açık (NYSE/NASDAQ/ARCA) | **Stocks** (+ Currency Forex) açık |
 | Kesirli hisse (Fractional) izni | Açık / Kapalı | Doğrulanmadı → varsayılan **`FRACTIONAL_SHARES=false`** (tam adet) |
 | Komisyon planı | `Fixed` / `Tiered` | **IBKR Pro** (`Fixed`/`Tiered` alt seçimi Aşama 5 komisyon mutabakatında netleşecek) |
-| Piyasa verisi aboneliği | Gecikmeli (ücretsiz) / ABD L1 (ücretli kalemler) | **Total USD 0** (ücretsiz `US Real-Time Non Consolidated Streaming Quotes` açık). **Zorunlu ön işlem (ücretsiz):** Client Portal'da `Market Data API Acknowledgement` imzalanmalı + `Market Data Subscriber Status` / `Non-Commercial Form` **Non-Professional** olarak ayarlanmalı. Önce ücretsiz gecikmeli/non-consolidated veri Aşama 4'te test edilecek; yetmezse onay ile Non-Pro ABD L1 (~$1.50–$4.50/ay) açılacak. |
-| İkinci / kısıtlı bot kullanıcısı | Ayrı kullanıcı adı + veri paylaşımı | **Hayır (tek kullanıcı)** — aynı anda ikinci cihazdan oturum açılırsa Gateway oturumu düşer |
-| Gateway yerleşim kararı | Seçenek A / B / C | **Seçenek A denemesi (mevcut 2 GiB sunucu)** — 24s ölçüm + `-Xmx512m` / `MemoryMax` / `OOMScoreAdjust=500` şartıyla; OOM/swap artışında durdurulur |
+| Piyasa verisi aboneliği | Gecikmeli (ücretsiz) / ABD L1 (ücretli kalemler) | **Total USD 0** (ücretsiz `US Real-Time Non Consolidated Streaming Quotes` açık). **Tamamlandı:** `Market Data API Acknowledgement` imzalandı, `Market Data Subscriber Status` / `Non-Commercial Form` **Non-Professional** olarak ayarlandı. Önce ücretsiz gecikmeli/tarihsel veri (`IBKR_MARKET_DATA_TYPE=3`) Aşama 4'te test edilecek; yetmezse onay ile Non-Pro ABD L1 (~$1.50–$4.50/ay) açılacak. |
+| İkinci / kısıtlı bot kullanıcısı | Ayrı kullanıcı adı + veri paylaşımı | **Tamamlandı** (kısıtlı `TWS` erişimli ikinci kullanıcı oluşturuldu; ana oturum çakışması engellendi) |
+| Gateway yerleşim kararı | Seçenek A / B / C | **Seçenek A (mevcut 2 GiB sunucu, bellek korumalı deneme)** — 24s ölçüm aktif; IB Gateway `-Xmx512m` + `MemoryMax=700M` + `OOMScoreAdjust=500` ile izole edildi; OOM/swap artışında durdurulur |
+
+---
+
+## 5. Sabitlenen Sürümler ve Paket Hash'leri (Aşama 2 / 4 Kilit)
+
+| Bileşen | Sürüm / Build | SHA-256 / Not |
+|---|---|---|
+| Python (izole `~/IBKR_bot/.venv`) | `Python 3.11.18` (`uv`) | Sistem `Python 3.10.12` ve Alpaca `.venv`'lerine dokunulmadı |
+| IB Gateway Stable Standalone (Linux x64) | `10.50 (.1i)` (`1.050.1.9`, JRE `25.0.5.0.3-zulu`) | `5e7a3acc2cc40095496ce473f0a6cba3b40be558dda51bb0ab2742e4282ab13f` (`-Xmx512m`) |
+| Resmi TWS Python API (`ibapi`) | `10.50.1` (`twsapi_macunix.1050.01.zip`, `protobuf 5.29.5`) | `aa065722ca732a41aab202c7bb72932e179b86e7ec51cefa063eb1983fe9f597` |
+| Grafik oturumu (loopback-only) | `Xvfb` + `openbox` + `x11vnc` (`127.0.0.1:5900`) + `noVNC`/`websockify` (`127.0.0.1:6080`) | UFW pasif olduğu için yalnızca `127.0.0.1` dinler; dış ağa kapalı, erişim SSH tüneliyle |

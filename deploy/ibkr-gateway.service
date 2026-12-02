@@ -1,0 +1,20 @@
+[Unit]
+Description=IB Gateway Stable Standalone (Manual Login + IB Key, Memory-Capped)
+After=ibkr-xvfb-novnc.service network-online.target
+Requires=ibkr-xvfb-novnc.service
+
+[Service]
+Type=simple
+User=salihceylan
+WorkingDirectory=/home/salihceylan/Jts/ibgateway
+Environment=DISPLAY=:99
+ExecStart=/home/salihceylan/Jts/ibgateway/ibgateway
+Restart=on-failure
+RestartSec=30
+MemoryMax=700M
+OOMScoreAdjust=500
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

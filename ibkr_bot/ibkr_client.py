@@ -211,13 +211,21 @@ class TwsApiTransport:
                 if ready_state["next_id"] is not None:
                     handshake_done.set()
 
-            def error(self, reqId, errorCode, errorString, advancedOrderRejectJson=""):
+            def error(self, reqId, *args):
+                # Support both ibapi 10.50+ (reqId, errorTime, errorCode, errorString, advancedOrderRejectJson)
+                # and older ibapi (reqId, errorCode, errorString, advancedOrderRejectJson)
+                if len(args) >= 3 and isinstance(args[0], int) and isinstance(args[1], int):
+                    _error_time, error_code, error_string = args[0], args[1], args[2]
+                elif len(args) >= 2:
+                    error_code, error_string = args[0], args[1]
+                else:
+                    error_code, error_string = 0, " ".join(str(a) for a in args)
                 transport._push_event(
                     {
                         "type": "error",
                         "req_id": int(reqId),
-                        "code": int(errorCode),
-                        "message": str(errorString),
+                        "code": int(error_code),
+                        "message": str(error_string),
                     }
                 )
 
@@ -312,15 +320,23 @@ class TwsApiTransport:
             def execDetailsEnd(self, reqId):
                 self._exec_ev.set()
 
-            def commissionReport(self, commissionReport):
+            def commissionAndFeesReport(self, commissionAndFeesReport):
+                val = getattr(
+                    commissionAndFeesReport,
+                    "commissionAndFees",
+                    getattr(commissionAndFeesReport, "commission", 0.0),
+                )
                 transport._push_event(
                     {
                         "type": "commission",
-                        "exec_id": str(commissionReport.execId),
-                        "commission": float(commissionReport.commission),
-                        "currency": str(commissionReport.currency or "USD"),
+                        "exec_id": str(commissionAndFeesReport.execId),
+                        "commission": float(val),
+                        "currency": str(commissionAndFeesReport.currency or "USD"),
                     }
                 )
+
+            def commissionReport(self, commissionReport):
+                self.commissionAndFeesReport(commissionReport)
 
             def historicalData(self, reqId, bar):
                 with self._pending_lock:
@@ -504,6 +520,7 @@ class TwsApiTransport:
     def place_order(self, leg: OrderLegSpec) -> None:
         if not self.is_connected():
             raise BrokerError("Not connected to IB Gateway")
+        from decimal import Decimal
         from ibapi.contract import Contract
         from ibapi.order import Order
 
@@ -518,7 +535,7 @@ class TwsApiTransport:
         o.orderId = int(leg.order_id)
         o.action = leg.side.upper()
         o.orderType = leg.order_type.upper()
-        o.totalQuantity = leg.qty
+        o.totalQuantity = Decimal(str(leg.qty))
         o.tif = leg.tif.upper()
         o.orderRef = leg.order_ref
         o.transmit = bool(leg.transmit)
@@ -533,7 +550,12 @@ class TwsApiTransport:
     def cancel_order(self, order_id: int) -> None:
         if not self.is_connected():
             raise BrokerError("Not connected to IB Gateway")
-        self._client.cancelOrder(int(order_id), "")
+        try:
+            from ibapi.order_cancel import OrderCancel
+
+            self._client.cancelOrder(int(order_id), OrderCancel())
+        except ImportError:
+            self._client.cancelOrder(int(order_id), "")
 
 
 class IBKRBroker:

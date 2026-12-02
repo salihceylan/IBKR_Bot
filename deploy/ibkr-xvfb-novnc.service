@@ -1,0 +1,19 @@
+[Unit]
+Description=IBKR Isolated Loopback Xvfb + x11vnc + noVNC Session
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=salihceylan
+WorkingDirectory=/home/salihceylan/IBKR_bot
+ExecStart=/bin/bash /home/salihceylan/IBKR_bot/deploy/start_xvfb_novnc.sh
+Restart=on-failure
+RestartSec=10
+MemoryMax=180M
+OOMScoreAdjust=500
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
