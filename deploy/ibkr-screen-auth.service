@@ -1,0 +1,22 @@
+[Unit]
+Description=IBKR Ephemeral Token Auth Gate for noVNC (127.0.0.1:6081)
+After=network-online.target
+
+[Service]
+Type=simple
+User=salihceylan
+WorkingDirectory=/home/salihceylan/IBKR_bot
+ExecStart=/home/salihceylan/IBKR_bot/.venv/bin/python -m ibkr_bot.screen_auth --session-file /home/salihceylan/IBKR_bot/data/screen_session.json --host 127.0.0.1 --port 6081 --url-prefix /ibkr-vnc
+Restart=on-failure
+RestartSec=5
+MemoryMax=48M
+OOMScoreAdjust=500
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/salihceylan/IBKR_bot/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

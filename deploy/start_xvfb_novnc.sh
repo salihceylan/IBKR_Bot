@@ -39,10 +39,4 @@ x11vnc \
   -bg \
   -o /tmp/ibkr_x11vnc.log
 
-"${BOT_ROOT}/.venv/bin/python" -m ibkr_bot.screen_auth \
-  --session-file "${BOT_ROOT}/data/screen_session.json" \
-  --host 127.0.0.1 \
-  --port 6081 \
-  --url-prefix /ibkr-vnc &
-
 exec websockify --web=/usr/share/novnc/ 127.0.0.1:6080 127.0.0.1:5900
