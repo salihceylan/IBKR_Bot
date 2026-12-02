@@ -1,8 +1,9 @@
 """IBKR Paper status & safe control commands. Run with python -m ibkr_bot.telegram.
 
 Designed to stay reachable even when IB Gateway is offline. Reads only masked
-snapshots (never broker credentials) and writes pause/resume commands to the
-isolated target-verified CommandQueue.
+snapshots (never broker credentials), writes pause/resume commands to the
+isolated target-verified CommandQueue, and issues short-lived one-time HTTPS
+screen links (/ekran) backed by loopback auth_request.
 """
 
 from __future__ import annotations
@@ -16,8 +17,9 @@ from typing import Optional
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from .config import Config
+from .config import Config, PROJECT_ROOT
 from .gateway import check_paper_account
+from .screen_auth import DEFAULT_TTL_SECONDS, issue_session, revoke_session
 from .snapshot import CommandQueue, SnapshotPublisher
 
 
@@ -101,6 +103,9 @@ def handle(
     *,
     snapshot_path: Optional[Path] = None,
     command_queue: Optional[CommandQueue] = None,
+    screen_base_url: str = "",
+    screen_session_path: Optional[Path] = None,
+    screen_ttl_seconds: int = DEFAULT_TTL_SECONDS,
 ):
     chat = message.get("chat", {})
     if chat.get("type") != "private" or str(chat.get("id")) != chat_id:
@@ -119,6 +124,22 @@ def handle(
         return _format_positions(snapshot)
     if command == "/emirler":
         return _format_orders(snapshot)
+    if command in ("/ekran", "/giris"):
+        base = (screen_base_url or "").strip().rstrip("/")
+        if not base or screen_session_path is None:
+            return "Ekran erişim adresi (IBKR_SCREEN_BASE_URL) henüz yapılandırılmadı."
+        sess = issue_session(screen_session_path, ttl_seconds=screen_ttl_seconds)
+        mins = max(1, int(screen_ttl_seconds // 60))
+        return (
+            f"IB Gateway giriş ekranı ({mins} dk geçerli, tek kullanımlık link):\n"
+            f"{base}/open?token={sess.entry_token}\n\n"
+            f"İşiniz bitince kapatmak için: /ekran_kapat"
+        )
+    if command == "/ekran_kapat":
+        if screen_session_path is None:
+            return "Ekran oturumu yapılandırılmadı."
+        revoked = revoke_session(screen_session_path)
+        return "IB Gateway ekran erişimi kapatıldı." if revoked else "Zaten açık bir ekran oturumu yoktu."
     if command == "/durdur":
         if command_queue is None:
             return "Komut kuyruğu yapılandırılmadı."
@@ -141,6 +162,8 @@ def handle(
         return (
             "/durum — bot ve hazırlık durumu\n"
             "/gateway — Paper oturumu ve hesap kontrolü\n"
+            "/ekran — 10 dk geçerli tek kullanımlık IB Gateway ekran linki\n"
+            "/ekran_kapat — ekran erişimini hemen kapat\n"
             "/hesap — maskelenmiş özkaynak ve harcanabilir USD\n"
             "/pozisyonlar — açık pozisyonlar\n"
             "/emirler — açık ve belirsiz emirler\n"
@@ -165,7 +188,13 @@ def main():
 
     cfg = Config.from_env(load_dotenv_file=False)
     snapshot_path = cfg.snapshot_path if cfg.account else None
-    command_queue = CommandQueue(cfg.command_queue_path, mode=cfg.mode_label, account=cfg.account) if cfg.account else None
+    command_queue = (
+        CommandQueue(cfg.command_queue_path, mode=cfg.mode_label, account=cfg.account)
+        if cfg.account
+        else None
+    )
+    screen_base_url = os.getenv("IBKR_SCREEN_BASE_URL", "").strip()
+    screen_session_path = PROJECT_ROOT / "data" / "screen_session.json"
 
     def call(method, **params):
         url = f"https://api.telegram.org/bot{token}/{method}"
@@ -192,9 +221,11 @@ def main():
                     os.getenv("IBKR_ACCOUNT", "") or os.getenv("IBKR_PAPER_ACCOUNT", ""),
                     snapshot_path=snapshot_path,
                     command_queue=command_queue,
+                    screen_base_url=screen_base_url,
+                    screen_session_path=screen_session_path,
                 )
                 if reply:
-                    call("sendMessage", chat_id=chat_id, text=reply)
+                    call("sendMessage", chat_id=chat_id, text=reply, disable_web_page_preview="true")
                 offset = update["update_id"] + 1
             delay = 2
         except (OSError, ValueError, RuntimeError):
