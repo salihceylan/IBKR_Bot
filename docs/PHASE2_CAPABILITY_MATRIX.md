@@ -69,12 +69,12 @@ Aşağıdaki kalemler IBKR Client Portal'dan doğrulanıp doldurulduğunda Aşam
 
 | Kontrol Kalemi | Beklenen / Seçenek | Doğrulanan Değer |
 |---|---|---|
-| Hesap türü | `Cash` / `Margin` | _[Kullanıcı doğrulaması bekleniyor]_ |
-| Baz para birimi | `USD` / `TRY` | _[Kullanıcı doğrulaması bekleniyor]_ |
-| Paper hesap kimliği | `DU[0-9]+` | _[Kullanıcı doğrulaması bekleniyor]_ |
-| ABD Hisse & ETF işlem izni | Açık (NYSE/NASDAQ/ARCA) | _[Kullanıcı doğrulaması bekleniyor]_ |
-| Kesirli hisse (Fractional) izni | Açık / Kapalı | _[Kullanıcı doğrulaması bekleniyor]_ |
-| Komisyon planı | `Fixed` / `Tiered` | _[Kullanıcı doğrulaması bekleniyor]_ |
-| Piyasa verisi aboneliği | Gecikmeli (ücretsiz) / ABD L1 (ücretli kalemler) | _[Kullanıcı doğrulaması bekleniyor]_ |
-| İkinci / kısıtlı bot kullanıcısı | Ayrı kullanıcı adı + veri paylaşımı | _[Kullanıcı doğrulaması bekleniyor]_ |
-| Gateway yerleşim kararı | Seçenek A / B / C | _[24s kapasite ölçümü + kullanıcı onayı]_ |
+| Hesap türü | `Cash` / `Margin` | **Cash** (T+1 takaslı nakit zorunlu; `ibkr_client.py` `min(usd_cash, settled_usd)` ile uyumlu) |
+| Baz para birimi | `USD` / `TRY` | **USD** |
+| Paper hesap kimliği | `DU[0-9]+` | Açık ve fonlu (sunucu `.env` aşamasında girilecek) |
+| ABD Hisse & ETF işlem izni | Açık (NYSE/NASDAQ/ARCA) | **Stocks** (+ Currency Forex) açık |
+| Kesirli hisse (Fractional) izni | Açık / Kapalı | Doğrulanmadı → varsayılan **`FRACTIONAL_SHARES=false`** (tam adet) |
+| Komisyon planı | `Fixed` / `Tiered` | **IBKR Pro** (`Fixed`/`Tiered` alt seçimi Aşama 5 komisyon mutabakatında netleşecek) |
+| Piyasa verisi aboneliği | Gecikmeli (ücretsiz) / ABD L1 (ücretli kalemler) | **Total USD 0** (ücretsiz `US Real-Time Non Consolidated Streaming Quotes` açık). **Zorunlu ön işlem (ücretsiz):** Client Portal'da `Market Data API Acknowledgement` imzalanmalı + `Market Data Subscriber Status` / `Non-Commercial Form` **Non-Professional** olarak ayarlanmalı. Önce ücretsiz gecikmeli/non-consolidated veri Aşama 4'te test edilecek; yetmezse onay ile Non-Pro ABD L1 (~$1.50–$4.50/ay) açılacak. |
+| İkinci / kısıtlı bot kullanıcısı | Ayrı kullanıcı adı + veri paylaşımı | **Hayır (tek kullanıcı)** — aynı anda ikinci cihazdan oturum açılırsa Gateway oturumu düşer |
+| Gateway yerleşim kararı | Seçenek A / B / C | **Seçenek A denemesi (mevcut 2 GiB sunucu)** — 24s ölçüm + `-Xmx512m` / `MemoryMax` / `OOMScoreAdjust=500` şartıyla; OOM/swap artışında durdurulur |
