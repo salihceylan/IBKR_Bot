@@ -203,7 +203,10 @@ class TwsApiTransport:
                 self._pos_buf: list[PositionInfo] = []
                 self._exec_ev = threading.Event()
                 self._exec_buf: list[FillRecord] = []
-                self._acct_summary_ev: dict[int, tuple[threading.Event, dict]] = {}
+                self._acct_summary_lock = threading.Lock()
+                self._acct_summary_req_id: Optional[int] = None
+                self._acct_summary_ready = threading.Event()
+                self._acct_summary_data: dict[str, dict[str, str]] = {}
 
             def nextValidId(self, orderId):
                 ready_state["next_id"] = int(orderId)
@@ -255,16 +258,14 @@ class TwsApiTransport:
                     slot[0].set()
 
             def accountSummary(self, reqId, account, tag, value, currency):
-                with self._pending_lock:
-                    slot = self._acct_summary_ev.get(reqId)
-                if slot is not None:
-                    slot[1].setdefault(currency or "BASE", {})[tag] = value
+                with self._acct_summary_lock:
+                    if self._acct_summary_req_id == reqId:
+                        self._acct_summary_data.setdefault(currency or "BASE", {})[tag] = value
 
             def accountSummaryEnd(self, reqId):
-                with self._pending_lock:
-                    slot = self._acct_summary_ev.get(reqId)
-                if slot is not None:
-                    slot[0].set()
+                with self._acct_summary_lock:
+                    if self._acct_summary_req_id == reqId:
+                        self._acct_summary_ready.set()
 
             def position(self, account, contract, position, avgCost):
                 qty = float(position)
@@ -393,6 +394,12 @@ class TwsApiTransport:
     def disconnect(self) -> None:
         if self._client is not None:
             try:
+                req_id = getattr(self._client, "_acct_summary_req_id", None)
+                if req_id is not None and self._client.isConnected():
+                    try:
+                        self._client.cancelAccountSummary(req_id)
+                    except Exception:
+                        pass
                 self._client.disconnect()
             finally:
                 self._client = None
@@ -438,26 +445,26 @@ class TwsApiTransport:
                 self._client._pending.pop(req_id, None)
 
     def fetch_account_summary(self, account: str) -> dict:
+        """Maintain a single persistent reqAccountSummary stream per connection (avoids IBKR Error 322)."""
         if not self.is_connected():
             raise BrokerError("Not connected to IB Gateway")
-        req_id = self._next_req_id()
-        ev = threading.Event()
-        data: dict = {}
-        with self._client._pending_lock:
-            self._client._acct_summary_ev[req_id] = (ev, data)
-        try:
+        need_subscribe = False
+        with self._client._acct_summary_lock:
+            if self._client._acct_summary_req_id is None:
+                req_id = self._next_req_id()
+                self._client._acct_summary_req_id = req_id
+                self._client._acct_summary_ready.clear()
+                self._client._acct_summary_data = {}
+                need_subscribe = True
+        if need_subscribe:
             tags = "NetLiquidation,BuyingPower,TotalCashValue,SettledCash,AvailableFunds"
             self._client.reqAccountSummary(req_id, "All", tags)
-            if not ev.wait(10.0):
-                raise BrokerError("Account summary request timed out")
-            return data
-        finally:
-            try:
-                self._client.cancelAccountSummary(req_id)
-            except Exception:
-                pass
-            with self._client._pending_lock:
-                self._client._acct_summary_ev.pop(req_id, None)
+        if not self._client._acct_summary_ready.wait(10.0):
+            with self._client._acct_summary_lock:
+                self._client._acct_summary_req_id = None
+            raise BrokerError("Account summary request timed out")
+        with self._client._acct_summary_lock:
+            return {cur: dict(vals) for cur, vals in self._client._acct_summary_data.items()}
 
     def fetch_positions(self, account: str) -> list[PositionInfo]:
         if not self.is_connected():
