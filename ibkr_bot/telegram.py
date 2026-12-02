@@ -1,9 +1,9 @@
 """IBKR Paper status & safe control commands. Run with python -m ibkr_bot.telegram.
 
-Designed to stay reachable even when IB Gateway is offline. Reads only masked
-snapshots (never broker credentials), writes pause/resume commands to the
-isolated target-verified CommandQueue, and issues short-lived one-time HTTPS
-screen links (/ekran) backed by loopback auth_request.
+Pure stdlib + lightweight local modules (ZERO numpy/pandas imports) so memory stays ~15 MiB.
+Stays reachable even when IB Gateway is offline. Reads only masked snapshots, equity history,
+trade journal, and static company info; writes pause/resume commands to CommandQueue and
+issues short-lived one-time HTTPS screen links (/ekran).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from typing import Optional
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
+from . import company_info, profit_report, trade_journal
 from .config import Config, PROJECT_ROOT
 from .gateway import check_paper_account
 from .screen_auth import DEFAULT_TTL_SECONDS, issue_session, revoke_session
@@ -95,6 +96,28 @@ def _format_orders(snapshot: Optional[dict]) -> str:
     return "\n".join(lines)
 
 
+def _format_company(query: str) -> str:
+    q = (query or "").strip()
+    if not q:
+        return "Kullanım: /sirket SEMBOL (örnek: /sirket NVDA)"
+    card = company_info.lookup(q)
+    if card is not None:
+        peers = company_info.peers_of(card.symbol) if hasattr(company_info, "peers_of") else ()
+        peer_txt = f"\nRakipler: {', '.join(peers)}" if peers else ""
+        return (
+            f"{card.symbol} — {card.name}\n"
+            f"Sektör: {card.sector} | İş kolu: {card.industry}\n"
+            f"{card.desc}{peer_txt}"
+        )
+    matches = company_info.search(q)[:5] if hasattr(company_info, "search") else []
+    if matches:
+        lines = [f"'{q}' için eşleşen semboller:"]
+        for c in matches:
+            lines.append(f"- {c.symbol}: {c.name} ({c.sector})")
+        return "\n".join(lines)
+    return f"'{q}' evrende bulunamadı."
+
+
 def handle(
     message,
     chat_id,
@@ -106,6 +129,8 @@ def handle(
     screen_base_url: str = "",
     screen_session_path: Optional[Path] = None,
     screen_ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    journal_dir: Optional[Path] = None,
+    equity_history_path: Optional[Path] = None,
 ):
     chat = message.get("chat", {})
     if chat.get("type") != "private" or str(chat.get("id")) != chat_id:
@@ -114,6 +139,7 @@ def handle(
     if not words:
         return None
     command = words[0].split("@")[0].lower()
+    arg = " ".join(words[1:]).strip()
     snapshot = SnapshotPublisher.read(snapshot_path) if snapshot_path is not None else None
 
     if command == "/durum":
@@ -124,6 +150,19 @@ def handle(
         return _format_positions(snapshot)
     if command == "/emirler":
         return _format_orders(snapshot)
+    if command == "/why":
+        if journal_dir is None:
+            return "İşlem günlüğü yolu yapılandırılmadı."
+        sym = words[1] if len(words) >= 2 else None
+        entries = trade_journal.read_recent(journal_dir, symbol=sym, limit=5)
+        return trade_journal.format_why(entries, symbol=sym)
+    if command == "/kar":
+        points = profit_report.load_equity_points(equity_history_path) if equity_history_path is not None else []
+        cur_eq = (snapshot or {}).get("account", {}).get("equity") if isinstance((snapshot or {}).get("account"), dict) else None
+        summary = profit_report.compute_profit_summary(points, current_equity=cur_eq)
+        return profit_report.format_profit_report(summary)
+    if command == "/sirket":
+        return _format_company(arg)
     if command in ("/ekran", "/giris"):
         base = (screen_base_url or "").strip().rstrip("/")
         if not base or screen_session_path is None:
@@ -167,6 +206,9 @@ def handle(
             "/hesap — maskelenmiş özkaynak ve harcanabilir USD\n"
             "/pozisyonlar — açık pozisyonlar\n"
             "/emirler — açık ve belirsiz emirler\n"
+            "/why [SEMBOL] — son işlem nedenleri\n"
+            "/kar — dönemlik özkaynak kâr/zarar özeti\n"
+            "/sirket SEMBOL — şirket ve sektör kartı\n"
             "/durdur — yeni alımları duraklat\n"
             "/devam — duraklatmayı kaldır"
         )
@@ -193,6 +235,8 @@ def main():
         if cfg.account
         else None
     )
+    journal_dir = (cfg.log_dir / "trades") if cfg.account else None
+    equity_history_path = cfg.equity_history_path if cfg.account else None
     screen_base_url = os.getenv("IBKR_SCREEN_BASE_URL", "").strip()
     screen_session_path = PROJECT_ROOT / "data" / "screen_session.json"
 
@@ -223,6 +267,8 @@ def main():
                     command_queue=command_queue,
                     screen_base_url=screen_base_url,
                     screen_session_path=screen_session_path,
+                    journal_dir=journal_dir,
+                    equity_history_path=equity_history_path,
                 )
                 if reply:
                     call("sendMessage", chat_id=chat_id, text=reply, disable_web_page_preview="true")

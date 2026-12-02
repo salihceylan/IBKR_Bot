@@ -1,8 +1,14 @@
-"""IBKR Trading Bot orchestrator with Alpaca strategy/risk parity and fail-closed safety.
+"""IBKR Trading Bot orchestrator with full Alpaca strategy/risk parity and fail-closed safety.
 
-Runs deterministically via `run_once()` (single cycle) or `run_forever()`.
-All strategy and risk decisions execute on the main thread using pure modules
-(`strategy.py`, `risk.py`, `cash_parking.py`, `company_info.py`).
+Features:
+- Dual-sleeve portfolio (ETF SMA trend + monthly v5-S stock momentum with GICS sector cap,
+  entry SMA50, 20-business-day stop cooldown, and SPY SMA200 regime filter) plus single-symbol
+  strategies (`trend`, `mean_reversion`, `combined`, `sma`).
+- Multi-step persistent monthly rebalance (sells complete first; buys retry same NY day;
+  config fingerprint check; top-up support for underweight holdings).
+- Automatic protective stop audit, restoration, consolidation, and stop-exit cooldown detection.
+- Automatic `BIL` cash parking and pre-buy cash unparking (`cash_parking.py`).
+- Append-only trade journal (`trade_journal.py`) for `/why` observability.
 """
 
 from __future__ import annotations
@@ -14,10 +20,11 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Callable, Dict, Optional
 from zoneinfo import ZoneInfo
 
-from . import cash_parking, company_info
+from . import cash_parking, company_info, trade_journal
 from .broker_interface import BrokerError, ReadOnlyModeError, UncertainOrderError
 from .config import Config, EXIT_MODE_BRACKET, STRATEGY_PORTFOLIO
 from .ibkr_client import IBKRBroker
@@ -28,8 +35,10 @@ from .risk import (
     affordable_quantity,
     bracket_prices,
     can_open_position,
+    floor_qty,
     fractional_affordable_quantity,
     fractional_position_size,
+    is_whole_qty,
     position_size,
     stop_distance,
 )
@@ -50,6 +59,7 @@ from .strategy import (
 
 MARKET_TZ = ZoneInfo("America/New_York")
 BARS_LIMIT = 270
+TOPUP_THRESHOLD_PP = 1.0
 logger = logging.getLogger("ibkr_bot")
 
 
@@ -114,11 +124,12 @@ class IBKRTradingBot:
         self._owns_ledger = ledger is None
         self.ledger = ledger or OrderLedger(cfg.ledger_path, lock_path=cfg.lock_path)
         self.broker = broker or IBKRBroker(cfg, ledger=self.ledger, now_fn=self._now)
+        self.journal_dir: Path = cfg.log_dir / "trades"
 
         self.state = BotState.load(
             cfg.state_path, expected_mode=cfg.mode_label, expected_account=cfg.account
         )
-        # Restore persistent manual pause into ReadinessGate immediately (survives restarts!)
+        # Restore persistent manual pause into ReadinessGate immediately (survives restarts)
         self.broker.readiness.manual_pause = self.state.manual_pause
 
         self.snapshot_publisher = SnapshotPublisher(
@@ -178,11 +189,42 @@ class IBKRTradingBot:
     def _market_today(self) -> date:
         return self._market_now().date()
 
+    def _managed_symbols(self) -> set[str]:
+        return set(self.owners) if self._portfolio else set(self.cfg.symbols)
+
+    def _park_symbol(self) -> str:
+        return cash_parking.canonical_symbol(self.cfg.cash_parking_symbol)
+
     def _save_state(self) -> None:
         self.state.manual_pause = bool(self.broker.readiness.manual_pause)
         self.state.circuit_breaker = self.circuit_breaker.to_state()
         self.state.same_day_guard = self.same_day_guard.to_state()
         self.state.save(self.cfg.state_path)
+
+    def _journal(
+        self,
+        *,
+        action: str,
+        symbol: str,
+        reason: str,
+        qty: Optional[float] = None,
+        price: Optional[float] = None,
+        order_ref: str = "",
+        order_id: Optional[int] = None,
+        details: Optional[dict] = None,
+    ) -> None:
+        trade_journal.record_trade(
+            self.journal_dir,
+            action=action,
+            symbol=symbol,
+            reason=reason,
+            qty=qty,
+            price=price,
+            order_ref=order_ref,
+            order_id=order_id,
+            details=details,
+            when=self._now(),
+        )
 
     def _drain_commands(self) -> None:
         for item in self.command_queue.drain_matching():
@@ -200,6 +242,9 @@ class IBKRTradingBot:
                 self._save_state()
                 logger.info("[OK] Manual pause cleared via command queue.")
 
+    # ------------------------------------------------------------------
+    # Stop cooldown & protective stop audit / restoration / consolidation
+    # ------------------------------------------------------------------
     def _prune_cooldowns(self, today: date) -> set[str]:
         days = self.cfg.portfolio_stop_cooldown_days
         if days <= 0:
@@ -218,41 +263,208 @@ class IBKRTradingBot:
             self.state.stop_cooldowns.pop(sym, None)
         return set(self.state.stop_cooldowns)
 
-    def _compute_order_qty(
+    def _record_external_exits_and_cooldowns(self, newly_gone: set[str], today: date) -> None:
+        """Record stop cooldowns & journal entries for positions closed outside signal exits (e.g. disaster stop)."""
+        managed = self._managed_symbols()
+        park_sym = self._park_symbol()
+        for sym in sorted(newly_gone):
+            if sym == park_sym or sym not in managed:
+                continue
+            if self._portfolio and self.cfg.portfolio_stop_cooldown_days > 0:
+                self.state.stop_cooldowns[sym] = today.isoformat()
+            self._journal(
+                action="STOP_EXIT",
+                symbol=sym,
+                reason=f"Position closed externally (likely protective stop); cooldown={self.cfg.portfolio_stop_cooldown_days}d",
+                details={"cooldown_days": self.cfg.portfolio_stop_cooldown_days},
+            )
+
+    def _audit_protective_stops(
         self,
         *,
-        symbol: str,
-        df,
-        price: float,
-        equity: float,
-        spendable_usd: float,
-    ) -> float:
+        positions: dict[str, dict],
+        open_orders: list[dict],
+        market_open: bool,
+        report: CycleReport,
+    ) -> None:
+        """Ensure every managed open position has exactly ONE bot protective STP covering its full qty."""
+        if not self.cfg.orders_allowed() or not market_open:
+            return
+        can_protect, _reasons = self.broker.readiness.can_manage_protection(self._now())
+        if not can_protect:
+            return
+
+        managed = self._managed_symbols()
+        park_sym = self._park_symbol()
+        stop_pct = (
+            self.cfg.stop_loss_percent
+            if self.cfg.exit_mode == EXIT_MODE_BRACKET
+            else self.cfg.disaster_stop_percent
+        )
+
+        for sym in sorted(positions):
+            if sym == park_sym or sym not in managed:
+                continue
+            pos = positions[sym]
+            pos_qty = float(pos.get("qty", 0.0))
+            if pos_qty <= 0:
+                continue
+
+            bot_stops = [
+                o
+                for o in open_orders
+                if str(o.get("symbol", "")).upper() == sym
+                and o.get("is_bot_order")
+                and str(o.get("side", "")).lower() == "sell"
+                and str(o.get("type", "")).lower() == "stp"
+            ]
+            covered_qty = sum(float(o.get("remaining_qty", o.get("qty", 0.0))) for o in bot_stops)
+
+            needs_restore = len(bot_stops) == 0
+            needs_consolidate = len(bot_stops) > 1 or (
+                len(bot_stops) == 1 and abs(covered_qty - pos_qty) > 1e-4
+            )
+            if not needs_restore and not needs_consolidate:
+                continue
+
+            avg_entry = float(pos.get("avg_entry_price", 0.0))
+            cur_price = float(pos.get("current_price", 0.0)) or avg_entry
+            if cur_price <= 0:
+                cur_price = self.broker.get_latest_price(sym) or 0.0
+            base_price = avg_entry if avg_entry > 0 else cur_price
+            if base_price <= 0 or cur_price <= 0:
+                continue
+
+            raw_stop = round(base_price * (1.0 - stop_pct / 100.0), 2)
+            safe_stop = round(min(raw_stop, cur_price * 0.995), 2)
+            if safe_stop <= 0:
+                continue
+
+            try:
+                if needs_consolidate:
+                    if not self.broker.cancel_orders_and_wait(sym):
+                        report.errors.append(f"STOP {sym}: failed to cancel old stops before consolidation")
+                        continue
+                if is_whole_qty(pos_qty):
+                    res = self.broker.submit_protective_stop(sym, int(round(pos_qty)), safe_stop)
+                else:
+                    res = self.broker.submit_day_stop(sym, floor_qty(pos_qty), safe_stop)
+                act = "CONSOLIDATE_STOP" if needs_consolidate else "PROTECTIVE_STOP"
+                reason = (
+                    f"Consolidated {len(bot_stops)} stops ({covered_qty:g} -> {pos_qty:g}) @ ${safe_stop:.2f}"
+                    if needs_consolidate
+                    else f"Restored missing protective stop (-{stop_pct:g}%) @ ${safe_stop:.2f}"
+                )
+                report.submitted_orders.append(
+                    {"action": act, "symbol": sym, "qty": res.qty, "order_ref": res.order_ref, "order_id": res.order_id}
+                )
+                self._journal(
+                    action=act,
+                    symbol=sym,
+                    reason=reason,
+                    qty=res.qty,
+                    price=safe_stop,
+                    order_ref=res.order_ref,
+                    order_id=res.order_id,
+                )
+            except (ReadOnlyModeError, UncertainOrderError, BrokerError, ValueError) as exc:
+                report.errors.append(f"STOP {sym}: {exc}")
+
+    # ------------------------------------------------------------------
+    # Position sizing, automatic BIL unpark, and order execution
+    # ------------------------------------------------------------------
+    def _target_order_qty(self, *, symbol: str, df, price: float, equity: float) -> float:
         atr_series = atr(df, period=self.cfg.atr_period) if df is not None and len(df) > self.cfg.atr_period else None
-        atr_val = float(atr_series.iloc[-1]) if atr_series is not None and not atr_series.empty and math.isfinite(float(atr_series.iloc[-1])) else None
+        atr_val = (
+            float(atr_series.iloc[-1])
+            if atr_series is not None and not atr_series.empty and math.isfinite(float(atr_series.iloc[-1]))
+            else None
+        )
         stop_pct = self.cfg.disaster_stop_percent if self.cfg.exit_mode != EXIT_MODE_BRACKET else self.cfg.stop_loss_percent
         dist = stop_distance(price, atr_val, stop_pct)
 
-        usable_cash = max(0.0, spendable_usd - self.cfg.estimated_fee_usd)
         if self.cfg.fractional_shares and self.broker.is_fractionable(symbol):
-            target_qty = fractional_position_size(
+            return fractional_position_size(
                 equity=equity,
                 price=price,
                 cash_per_trade_percent=self.cfg.cash_per_trade_percent,
                 risk_per_trade_percent=self.cfg.risk_per_trade_percent,
                 stop_distance=dist,
             )
-            max_aff = fractional_affordable_quantity(usable_cash, price)
-            return min(target_qty, max_aff)
-
-        target_int = position_size(
-            equity=equity,
-            price=price,
-            cash_per_trade_percent=self.cfg.cash_per_trade_percent,
-            risk_per_trade_percent=self.cfg.risk_per_trade_percent,
-            stop_distance=dist,
+        return float(
+            position_size(
+                equity=equity,
+                price=price,
+                cash_per_trade_percent=self.cfg.cash_per_trade_percent,
+                risk_per_trade_percent=self.cfg.risk_per_trade_percent,
+                stop_distance=dist,
+            )
         )
-        max_aff_int = affordable_quantity(usable_cash, price)
-        return float(min(target_int, max_aff_int))
+
+    def _cap_qty_to_cash(self, *, symbol: str, desired_qty: float, price: float, spendable_usd: float) -> float:
+        usable_cash = max(0.0, spendable_usd - self.cfg.estimated_fee_usd)
+        if self.cfg.fractional_shares and self.broker.is_fractionable(symbol):
+            return min(desired_qty, fractional_affordable_quantity(usable_cash, price))
+        return float(min(int(desired_qty), affordable_quantity(usable_cash, price)))
+
+    def _unpark_cash_if_needed(
+        self,
+        *,
+        needed_usd: float,
+        acct: dict,
+        positions: dict[str, dict],
+        report: CycleReport,
+    ) -> float:
+        """If spendable USD is short for a strategy buy and cash-parking shares are held, sell enough to free cash."""
+        spendable = float(acct.get("spendable_usd", 0.0))
+        park_sym = self._park_symbol()
+        if not park_sym or spendable + 1e-9 >= needed_usd:
+            return spendable
+        park_pos = positions.get(park_sym)
+        if not park_pos:
+            return spendable
+        held_qty = float(park_pos.get("qty", 0.0))
+        if held_qty <= 0:
+            return spendable
+
+        park_price = float(park_pos.get("current_price", 0.0)) or (self.broker.get_latest_price(park_sym) or 0.0)
+        if park_price <= 0:
+            return spendable
+
+        shortfall = needed_usd - spendable
+        use_frac = self.cfg.fractional_shares and self.broker.is_fractionable(park_sym)
+        sell_qty = (
+            cash_parking.unpark_quantity_fractional(shortfall, park_price, held_qty)
+            if use_frac
+            else float(cash_parking.unpark_quantity(shortfall, park_price, held_qty))
+        )
+        if sell_qty <= 0:
+            return spendable
+
+        try:
+            res = self.broker.submit_park_sell(park_sym, sell_qty)
+            self.broker.wait_for_fill(res.order_id, timeout=20.0)
+            report.submitted_orders.append(
+                {"action": "PARK_SELL", "symbol": park_sym, "qty": res.qty, "order_ref": res.order_ref, "order_id": res.order_id}
+            )
+            self._journal(
+                action="UNPARK",
+                symbol=park_sym,
+                reason=f"Freed cash for strategy entry (shortfall=${shortfall:.2f})",
+                qty=res.qty,
+                price=park_price,
+                order_ref=res.order_ref,
+                order_id=res.order_id,
+            )
+            refreshed_acct = self.broker.get_account_info()
+            acct.update(refreshed_acct)
+            refreshed_pos = self.broker.get_open_positions()
+            positions.clear()
+            positions.update(refreshed_pos)
+            return float(acct.get("spendable_usd", 0.0))
+        except (ReadOnlyModeError, UncertainOrderError, BrokerError, ValueError) as exc:
+            report.errors.append(f"UNPARK {park_sym}: {exc}")
+            return spendable
 
     def _try_open_position(
         self,
@@ -260,60 +472,86 @@ class IBKRTradingBot:
         symbol: str,
         df,
         price: float,
-        equity: float,
-        spendable_usd: float,
+        acct: dict,
         positions: dict[str, dict],
         pending_buys: set[str],
         today: date,
         report: CycleReport,
-    ) -> None:
-        if symbol in positions or symbol in pending_buys:
+        reason: str = "strategy signal",
+        topup: bool = False,
+    ) -> bool:
+        if not topup and (symbol in positions or symbol in pending_buys):
             report.skipped_actions.append(f"BUY {symbol}: already held or pending")
-            return
+            return False
+        if topup and symbol in pending_buys:
+            report.skipped_actions.append(f"TOPUP {symbol}: buy already pending")
+            return False
         if symbol in self.state.blocklist:
             report.skipped_actions.append(f"BUY {symbol}: blocklisted")
-            return
+            return False
         if not self.same_day_guard.can_buy(symbol, today):
             report.skipped_actions.append(f"BUY {symbol}: same-day guard")
-            return
+            return False
         if not report.market_open:
             report.skipped_actions.append(f"BUY {symbol}: market closed")
-            return
+            return False
         if not self.cfg.orders_allowed():
             report.skipped_actions.append(f"BUY {symbol}: read-only mode")
-            return
+            return False
         ready_now, reasons_now = self.broker.readiness.can_place_new_orders(self._now())
         if not ready_now:
             report.skipped_actions.append(f"BUY {symbol}: readiness blocked ({', '.join(reasons_now)})")
-            return
+            return False
 
-        qty = self._compute_order_qty(
-            symbol=symbol, df=df, price=price, equity=equity, spendable_usd=spendable_usd
-        )
-        if qty <= 0:
+        equity = float(acct.get("equity", 0.0))
+        desired_qty = self._target_order_qty(symbol=symbol, df=df, price=price, equity=equity)
+        if topup and symbol in positions:
+            held = float(positions[symbol].get("qty", 0.0))
+            desired_qty = max(0.0, desired_qty - held)
+            if not (self.cfg.fractional_shares and self.broker.is_fractionable(symbol)):
+                desired_qty = float(math.floor(desired_qty))
+        if desired_qty <= 0:
             report.skipped_actions.append(f"BUY {symbol}: computed qty=0")
-            return
+            return False
+
+        needed_usd = desired_qty * price + self.cfg.estimated_fee_usd
+        spendable_usd = self._unpark_cash_if_needed(
+            needed_usd=needed_usd, acct=acct, positions=positions, report=report
+        )
+        qty = self._cap_qty_to_cash(symbol=symbol, desired_qty=desired_qty, price=price, spendable_usd=spendable_usd)
+        if qty <= 0:
+            report.skipped_actions.append(f"BUY {symbol}: insufficient spendable USD (${spendable_usd:.2f})")
+            return False
 
         try:
             if self.cfg.exit_mode == EXIT_MODE_BRACKET:
                 sl, tp = bracket_prices(price, self.cfg.stop_loss_percent, self.cfg.take_profit_percent)
-                res = self.broker.submit_bracket_buy(
-                    symbol, int(qty), sl, tp, reference_price=price
-                )
+                res = self.broker.submit_bracket_buy(symbol, int(qty), sl, tp, reference_price=price)
             elif self.cfg.fractional_shares and self.broker.is_fractionable(symbol):
                 res = self.broker.submit_fractional_buy(symbol, qty, reference_price=price)
             else:
                 stop_price = round(price * (1.0 - self.cfg.disaster_stop_percent / 100.0), 2)
-                res = self.broker.submit_oto_stop_buy(
-                    symbol, int(qty), stop_price, reference_price=price
-                )
+                res = self.broker.submit_oto_stop_buy(symbol, int(qty), stop_price, reference_price=price)
             self.same_day_guard.record_buy(symbol, today)
             pending_buys.add(symbol)
+            acct["spendable_usd"] = max(0.0, spendable_usd - (float(res.qty) * price + self.cfg.estimated_fee_usd))
+            act = "TOPUP" if topup else "BUY"
             report.submitted_orders.append(
-                {"action": "BUY", "symbol": symbol, "qty": res.qty, "order_ref": res.order_ref, "order_id": res.order_id}
+                {"action": act, "symbol": symbol, "qty": res.qty, "order_ref": res.order_ref, "order_id": res.order_id}
             )
+            self._journal(
+                action=act,
+                symbol=symbol,
+                reason=reason,
+                qty=res.qty,
+                price=price,
+                order_ref=res.order_ref,
+                order_id=res.order_id,
+            )
+            return True
         except (ReadOnlyModeError, UncertainOrderError, BrokerError, ValueError) as exc:
             report.errors.append(f"BUY {symbol}: {exc}")
+            return False
 
     def _try_close_position(
         self,
@@ -322,33 +560,258 @@ class IBKRTradingBot:
         positions: dict[str, dict],
         today: date,
         report: CycleReport,
-    ) -> None:
+        reason: str = "strategy exit",
+    ) -> bool:
         if symbol not in positions:
-            return
+            return True
         if not self.same_day_guard.can_sell(symbol, today):
             report.skipped_actions.append(f"SELL {symbol}: same-day guard")
-            return
+            return False
         if not report.market_open:
             report.skipped_actions.append(f"SELL {symbol}: market closed")
-            return
+            return False
         if not self.cfg.orders_allowed():
             report.skipped_actions.append(f"SELL {symbol}: read-only mode")
-            return
+            return False
         try:
+            pos = positions[symbol]
             res = self.broker.close_position(symbol)
             if res is not None:
                 self.same_day_guard.record_exit(symbol, today)
                 report.submitted_orders.append(
                     {"action": "SELL", "symbol": symbol, "qty": res.qty, "order_ref": res.order_ref, "order_id": res.order_id}
                 )
+                self._journal(
+                    action="SELL",
+                    symbol=symbol,
+                    reason=reason,
+                    qty=res.qty,
+                    price=float(pos.get("current_price", 0.0)) or None,
+                    order_ref=res.order_ref,
+                    order_id=res.order_id,
+                )
+            return True
         except (ReadOnlyModeError, UncertainOrderError, BrokerError, ValueError) as exc:
             report.errors.append(f"SELL {symbol}: {exc}")
+            return False
 
+    # ------------------------------------------------------------------
+    # Multi-step persistent monthly rebalance
+    # ------------------------------------------------------------------
+    def _rebalance_fingerprint(self, sleeve) -> dict:
+        top_k = getattr(sleeve.strategy, "top_k", self.cfg.portfolio_top_k)
+        return {"top_k": int(top_k), "stocks": sorted(sleeve.symbols)}
+
+    def _month_rebalanced(self, sleeve, today: date) -> bool:
+        month = _month_key(today)
+        if self.state.rebalanced_month != month:
+            return False
+        rec = self.state.rebalance
+        return (
+            isinstance(rec, dict)
+            and rec.get("month") == month
+            and rec.get("fingerprint") == self._rebalance_fingerprint(sleeve)
+        )
+
+    def _topup_candidates(self, sleeve, target: set[str], positions: dict[str, dict], equity: float) -> list[str]:
+        if not (math.isfinite(equity) and equity > 0):
+            return []
+        candidates: list[str] = []
+        for sym in sorted(target):
+            if sym not in positions or sym in self.state.blocklist:
+                continue
+            pos = positions[sym]
+            val = float(pos.get("market_value", 0.0))
+            if val <= 0:
+                val = float(pos.get("qty", 0.0)) * float(pos.get("current_price", 0.0))
+            deficit_pp = self.cfg.cash_per_trade_percent - (val / equity * 100.0)
+            if deficit_pp > TOPUP_THRESHOLD_PP + 1e-9:
+                candidates.append(sym)
+        return candidates
+
+    def _start_rebalance(
+        self,
+        *,
+        sleeve,
+        frames: Dict[str, object],
+        regime: Optional[bool],
+        positions: dict[str, dict],
+        equity: float,
+        cooldowns: set[str],
+        today: date,
+        report: CycleReport,
+    ) -> bool:
+        month = _month_key(today)
+        if regime is None:
+            report.skipped_actions.append(f"rebalance {month}: regime unknown (fail-closed)")
+            return False
+
+        held = [sym for sym in sleeve.symbols if sym in positions]
+        if regime is False:
+            target: set[str] = set()
+        else:
+            missing = [sym for sym in sleeve.symbols if sym not in frames]
+            if missing:
+                report.skipped_actions.append(f"rebalance {month}: missing bars ({len(missing)} symbols)")
+                return False
+            panel = closes_panel({sym: frames[sym] for sym in sleeve.symbols})
+            if isinstance(sleeve.strategy, MomentumRotation) and (
+                self.cfg.portfolio_max_per_sector > 0
+                or self.cfg.portfolio_entry_trend_sma >= 2
+                or self.cfg.portfolio_stop_cooldown_days > 0
+            ):
+                sector_of = (
+                    (lambda s: (c.sector if (c := company_info.lookup(s)) is not None else None))
+                    if self.cfg.portfolio_max_per_sector > 0
+                    else None
+                )
+                picked = set(
+                    select_v5_stocks(
+                        panel,
+                        top_k=sleeve.strategy.top_k,
+                        lookback=sleeve.strategy.lookback,
+                        skip=sleeve.strategy.skip,
+                        absolute_filter=sleeve.strategy.absolute_filter,
+                        max_per_sector=self.cfg.portfolio_max_per_sector or None,
+                        sector_of=sector_of,
+                        entry_trend_sma=self.cfg.portfolio_entry_trend_sma or None,
+                        excluded=cooldowns or None,
+                    )
+                )
+            else:
+                picked = sleeve.strategy.select(panel, current_holdings=set(held))
+            target = {str(s) for s in picked} & set(sleeve.symbols)
+
+        report.rebalance_target = sorted(target)
+        sell_pending = [sym for sym in held if sym not in target]
+        buy_pending = [sym for sym in sorted(target) if sym not in positions]
+        topup_pending = self._topup_candidates(sleeve, target, positions, equity) if regime else []
+
+        self.state.rebalance = {
+            "month": month,
+            "day": today.isoformat(),
+            "regime_on": bool(regime),
+            "fingerprint": self._rebalance_fingerprint(sleeve),
+            "target": sorted(target),
+            "sell_pending": sell_pending,
+            "buy_pending": buy_pending,
+            "topup_pending": topup_pending,
+            "sold": [],
+            "bought": [],
+        }
+        if self.cfg.orders_allowed():
+            self.state.rebalanced_month = month
+        return True
+
+    def _continue_rebalance(
+        self,
+        *,
+        frames: Dict[str, object],
+        acct: dict,
+        positions: dict[str, dict],
+        pending_buys: set[str],
+        entries_blocked: bool,
+        today: date,
+        report: CycleReport,
+    ) -> None:
+        rec = self.state.rebalance
+        if not isinstance(rec, dict):
+            return
+        report.rebalance_target = list(rec.get("target") or [])
+
+        # Drop stale buys/topups from an earlier trading day; sells ALWAYS continue until cleared
+        if rec.get("day") != today.isoformat():
+            rec["buy_pending"] = []
+            rec["topup_pending"] = []
+
+        # Step 1: Complete all outgoing sells BEFORE placing any rebalance buys
+        remaining_sells: list[str] = []
+        for sym in list(rec.get("sell_pending") or []):
+            if sym not in positions:
+                if sym not in rec.setdefault("sold", []):
+                    rec["sold"].append(sym)
+                continue
+            ok = self._try_close_position(
+                symbol=sym,
+                positions=positions,
+                today=today,
+                report=report,
+                reason=f"Monthly rebalance {rec.get('month')} exit (outside target)",
+            )
+            if ok and self.cfg.orders_allowed():
+                if sym not in rec.setdefault("sold", []):
+                    rec["sold"].append(sym)
+                positions.pop(sym, None)
+            else:
+                remaining_sells.append(sym)
+        rec["sell_pending"] = remaining_sells
+
+        if remaining_sells:
+            return  # Do not start buys while outgoing sells remain pending
+
+        if entries_blocked or not rec.get("regime_on"):
+            return
+
+        # Step 2: Execute new target buys (same NY day only)
+        remaining_buys: list[str] = []
+        for sym in list(rec.get("buy_pending") or []):
+            if sym in positions:
+                if sym not in rec.setdefault("bought", []):
+                    rec["bought"].append(sym)
+                continue
+            df = frames.get(sym)
+            if df is None:
+                remaining_buys.append(sym)
+                continue
+            ok = self._try_open_position(
+                symbol=sym,
+                df=df,
+                price=float(df["close"].iloc[-1]),
+                acct=acct,
+                positions=positions,
+                pending_buys=pending_buys,
+                today=today,
+                report=report,
+                reason=f"Monthly rebalance {rec.get('month')} v5-S momentum entry",
+            )
+            if ok:
+                if sym not in rec.setdefault("bought", []):
+                    rec["bought"].append(sym)
+            else:
+                remaining_buys.append(sym)
+        rec["buy_pending"] = remaining_buys
+
+        # Step 3: Execute underweight top-ups (same NY day only)
+        remaining_topups: list[str] = []
+        for sym in list(rec.get("topup_pending") or []):
+            df = frames.get(sym)
+            if df is None or sym not in positions:
+                continue
+            ok = self._try_open_position(
+                symbol=sym,
+                df=df,
+                price=float(df["close"].iloc[-1]),
+                acct=acct,
+                positions=positions,
+                pending_buys=pending_buys,
+                today=today,
+                report=report,
+                reason=f"Monthly rebalance {rec.get('month')} weight top-up",
+                topup=True,
+            )
+            if not ok and self.cfg.orders_allowed():
+                remaining_topups.append(sym)
+        rec["topup_pending"] = remaining_topups
+
+    # ------------------------------------------------------------------
+    # Portfolio & Single-Strategy Cycles
+    # ------------------------------------------------------------------
     def _run_portfolio_cycle(
         self,
         *,
         acct: dict,
         positions: dict[str, dict],
+        open_orders: list[dict],
         pending_buys: set[str],
         today: date,
         entries_blocked: bool,
@@ -368,8 +831,12 @@ class IBKRTradingBot:
         if regime is not None:
             self.state.regime_on = regime
 
+        # Audit / restore / consolidate protective stops before trading sleeves
+        self._audit_protective_stops(
+            positions=positions, open_orders=open_orders, market_open=report.market_open, report=report
+        )
+
         equity = float(acct.get("equity", 0.0))
-        spendable_usd = float(acct.get("spendable_usd", 0.0))
         cooldowns = self._prune_cooldowns(today)
 
         etf_sleeve = next((s for s in self.sleeves if s.kind == "signal"), None)
@@ -383,7 +850,13 @@ class IBKRTradingBot:
                 report.signals[symbol] = sig.value
                 last_close = float(df["close"].iloc[-1])
                 if sig == Signal.SELL and has_pos:
-                    self._try_close_position(symbol=symbol, positions=positions, today=today, report=report)
+                    self._try_close_position(
+                        symbol=symbol,
+                        positions=positions,
+                        today=today,
+                        report=report,
+                        reason="ETF sleeve SMA trend SELL signal",
+                    )
                 elif sig == Signal.BUY and not has_pos:
                     if entries_blocked or regime is not True:
                         report.skipped_actions.append(f"BUY {symbol}: regime risk-off/unknown or entries blocked")
@@ -399,133 +872,113 @@ class IBKRTradingBot:
                         symbol=symbol,
                         df=df,
                         price=last_close,
-                        equity=equity,
-                        spendable_usd=spendable_usd,
+                        acct=acct,
                         positions=positions,
                         pending_buys=pending_buys,
                         today=today,
                         report=report,
+                        reason="ETF sleeve SMA trend BUY (SPY risk-on)",
                     )
 
         stock_sleeve = next((s for s in self.sleeves if s.kind == "rotation"), None)
         if stock_sleeve is not None and stock_sleeve.symbols and not self.broker.readiness.manual_pause:
-            month = _month_key(today)
-            if report.market_open and self.state.rebalanced_month != month:
-                if regime is None:
-                    report.skipped_actions.append(f"rebalance {month}: regime unknown (fail-closed)")
-                elif regime is False:
-                    target: set[str] = set()
-                    report.rebalance_target = []
-                    for sym in stock_sleeve.symbols:
-                        if sym in positions:
-                            self._try_close_position(symbol=sym, positions=positions, today=today, report=report)
-                    if self.cfg.orders_allowed() and not report.errors:
-                        self.state.rebalanced_month = month
-                else:
-                    missing = [sym for sym in stock_sleeve.symbols if sym not in frames]
-                    if missing:
-                        report.skipped_actions.append(f"rebalance {month}: missing bars ({len(missing)} symbols)")
-                    else:
-                        panel = closes_panel({sym: frames[sym] for sym in stock_sleeve.symbols})
-                        if isinstance(stock_sleeve.strategy, MomentumRotation) and (
-                            self.cfg.portfolio_max_per_sector > 0
-                            or self.cfg.portfolio_entry_trend_sma >= 2
-                            or self.cfg.portfolio_stop_cooldown_days > 0
-                        ):
-                            sector_of = (
-                                (lambda s: (c.sector if (c := company_info.lookup(s)) is not None else None))
-                                if self.cfg.portfolio_max_per_sector > 0
-                                else None
-                            )
-                            picked = set(
-                                select_v5_stocks(
-                                    panel,
-                                    top_k=stock_sleeve.strategy.top_k,
-                                    lookback=stock_sleeve.strategy.lookback,
-                                    skip=stock_sleeve.strategy.skip,
-                                    absolute_filter=stock_sleeve.strategy.absolute_filter,
-                                    max_per_sector=self.cfg.portfolio_max_per_sector or None,
-                                    sector_of=sector_of,
-                                    entry_trend_sma=self.cfg.portfolio_entry_trend_sma or None,
-                                    excluded=cooldowns or None,
-                                )
-                            )
-                        else:
-                            held_stocks = {s for s in stock_sleeve.symbols if s in positions}
-                            picked = stock_sleeve.strategy.select(panel, current_holdings=held_stocks)
-
-                        target = {str(s) for s in picked} & set(stock_sleeve.symbols)
-                        report.rebalance_target = sorted(target)
-
-                        for sym in stock_sleeve.symbols:
-                            if sym in positions and sym not in target:
-                                self._try_close_position(symbol=sym, positions=positions, today=today, report=report)
-
-                        if not entries_blocked:
-                            for sym in sorted(target):
-                                if sym not in positions:
-                                    df = frames[sym]
-                                    self._try_open_position(
-                                        symbol=sym,
-                                        df=df,
-                                        price=float(df["close"].iloc[-1]),
-                                        equity=equity,
-                                        spendable_usd=spendable_usd,
-                                        positions=positions,
-                                        pending_buys=pending_buys,
-                                        today=today,
-                                        report=report,
-                                    )
-                        if self.cfg.orders_allowed() and not report.errors:
-                            self.state.rebalanced_month = month
+            rec = self.state.rebalance
+            stale_config = (
+                isinstance(rec, dict)
+                and rec.get("month") == _month_key(today)
+                and rec.get("fingerprint") != self._rebalance_fingerprint(stock_sleeve)
+            )
+            if isinstance(rec, dict) and not stale_config:
+                self._continue_rebalance(
+                    frames=frames,
+                    acct=acct,
+                    positions=positions,
+                    pending_buys=pending_buys,
+                    entries_blocked=entries_blocked,
+                    today=today,
+                    report=report,
+                )
+            if report.market_open and not self._month_rebalanced(stock_sleeve, today):
+                started = self._start_rebalance(
+                    sleeve=stock_sleeve,
+                    frames=frames,
+                    regime=regime,
+                    positions=positions,
+                    equity=equity,
+                    cooldowns=cooldowns,
+                    today=today,
+                    report=report,
+                )
+                if started:
+                    self._continue_rebalance(
+                        frames=frames,
+                        acct=acct,
+                        positions=positions,
+                        pending_buys=pending_buys,
+                        entries_blocked=entries_blocked,
+                        today=today,
+                        report=report,
+                    )
 
         # Cash parking (pure rules from cash_parking.py)
-        park_sym = self.cfg.cash_parking_symbol
+        park_sym = self._park_symbol()
         after_t = cash_parking.parse_after_et(self.cfg.cash_parking_after_et)
         if (
             park_sym
             and after_t is not None
             and report.market_open
             and self.cfg.orders_allowed()
-            and report.ready_for_new_orders
             and self.state.last_park_day != today.isoformat()
             and cash_parking.window_open(self._market_now().time(), after_t)
         ):
-            idle = cash_parking.idle_cash(
-                acct.get("spendable_usd", 0.0),
-                0.0,
-                equity,
-                self.cfg.cash_parking_min_pct,
-            )
-            park_price = self.broker.get_latest_price(park_sym)
-            if idle is not None and park_price is not None:
-                park_qty = (
-                    cash_parking.park_quantity_fractional(idle, park_price)
-                    if (self.cfg.fractional_shares and self.broker.is_fractionable(park_sym))
-                    else float(cash_parking.park_quantity(idle, park_price))
+            ready_now, _ = self.broker.readiness.can_place_new_orders(self._now())
+            if ready_now:
+                idle = cash_parking.idle_cash(
+                    acct.get("spendable_usd", 0.0),
+                    0.0,
+                    equity,
+                    self.cfg.cash_parking_min_pct,
                 )
-                if park_qty > 0:
-                    try:
-                        res = self.broker.submit_park_buy(park_sym, park_qty, reference_price=park_price)
-                        self.state.last_park_day = today.isoformat()
-                        report.submitted_orders.append(
-                            {"action": "PARK_BUY", "symbol": park_sym, "qty": res.qty, "order_ref": res.order_ref}
-                        )
-                    except (ReadOnlyModeError, BrokerError, ValueError) as exc:
-                        report.errors.append(f"PARK_BUY {park_sym}: {exc}")
+                park_price = self.broker.get_latest_price(park_sym)
+                if idle is not None and park_price is not None:
+                    park_qty = (
+                        cash_parking.park_quantity_fractional(idle, park_price)
+                        if (self.cfg.fractional_shares and self.broker.is_fractionable(park_sym))
+                        else float(cash_parking.park_quantity(idle, park_price))
+                    )
+                    if park_qty > 0:
+                        try:
+                            res = self.broker.submit_park_buy(park_sym, park_qty, reference_price=park_price)
+                            self.state.last_park_day = today.isoformat()
+                            report.submitted_orders.append(
+                                {"action": "PARK_BUY", "symbol": park_sym, "qty": res.qty, "order_ref": res.order_ref}
+                            )
+                            self._journal(
+                                action="PARK",
+                                symbol=park_sym,
+                                reason=f"Idle cash parked (idle=${idle:.2f}, min_pct={self.cfg.cash_parking_min_pct:g}%)",
+                                qty=res.qty,
+                                price=park_price,
+                                order_ref=res.order_ref,
+                                order_id=res.order_id,
+                            )
+                        except (ReadOnlyModeError, BrokerError, ValueError) as exc:
+                            report.errors.append(f"PARK_BUY {park_sym}: {exc}")
 
     def _run_single_strategy_cycle(
         self,
         *,
         acct: dict,
         positions: dict[str, dict],
+        open_orders: list[dict],
         pending_buys: set[str],
         today: date,
         entries_blocked: bool,
         report: CycleReport,
     ) -> None:
-        equity = float(acct.get("equity", 0.0))
-        spendable_usd = float(acct.get("spendable_usd", 0.0))
+        self._audit_protective_stops(
+            positions=positions, open_orders=open_orders, market_open=report.market_open, report=report
+        )
 
         for symbol in self.cfg.symbols:
             try:
@@ -542,7 +995,13 @@ class IBKRTradingBot:
             last_close = float(df["close"].iloc[-1])
 
             if sig == Signal.SELL and has_pos:
-                self._try_close_position(symbol=symbol, positions=positions, today=today, report=report)
+                self._try_close_position(
+                    symbol=symbol,
+                    positions=positions,
+                    today=today,
+                    report=report,
+                    reason=f"Strategy {self.cfg.strategy_name} SELL signal",
+                )
             elif sig == Signal.BUY and not has_pos:
                 if entries_blocked:
                     report.skipped_actions.append(f"BUY {symbol}: entries blocked")
@@ -555,16 +1014,16 @@ class IBKRTradingBot:
                     symbol=symbol,
                     df=df,
                     price=last_close,
-                    equity=equity,
-                    spendable_usd=spendable_usd,
+                    acct=acct,
                     positions=positions,
                     pending_buys=pending_buys,
                     today=today,
                     report=report,
+                    reason=f"Strategy {self.cfg.strategy_name} BUY signal",
                 )
 
     def run_once(self) -> CycleReport:
-        """Execute one deterministic reconciliation + strategy + snapshot cycle."""
+        """Execute one deterministic reconciliation + protection + strategy + snapshot cycle."""
         self._drain_commands()
         today = self._market_today()
         acct_info = self.broker.reconcile()
@@ -573,10 +1032,11 @@ class IBKRTradingBot:
         open_orders = self.broker.get_open_orders()
         pending_buys = self.broker.get_pending_buy_symbols()
 
-        self.same_day_guard.sync_positions(set(positions), today)
-        tripped = self.circuit_breaker.update(float(acct["equity"]), today)
+        newly_gone = self.same_day_guard.sync_positions(set(positions), today)
+        if newly_gone:
+            self._record_external_exits_and_cooldowns(newly_gone, today)
 
-        # Fetch fresh data check before evaluating readiness for new entries
+        tripped = self.circuit_breaker.update(float(acct["equity"]), today)
         market_open = self.broker.is_market_open()
         ready, reasons = self.broker.readiness.can_place_new_orders(self._now())
         entries_blocked = tripped or self.broker.readiness.manual_pause
@@ -594,6 +1054,7 @@ class IBKRTradingBot:
             self._run_portfolio_cycle(
                 acct=acct,
                 positions=positions,
+                open_orders=open_orders,
                 pending_buys=pending_buys,
                 today=today,
                 entries_blocked=entries_blocked,
@@ -603,13 +1064,13 @@ class IBKRTradingBot:
             self._run_single_strategy_cycle(
                 acct=acct,
                 positions=positions,
+                open_orders=open_orders,
                 pending_buys=pending_buys,
                 today=today,
                 entries_blocked=entries_blocked,
                 report=report,
             )
 
-        # Recompute readiness after cycle data fetches & any uncertain orders
         ready_after, reasons_after = self.broker.readiness.can_place_new_orders(self._now())
         report.ready_for_new_orders = ready_after
         report.blocking_reasons = list(reasons_after)
@@ -635,6 +1096,7 @@ class IBKRTradingBot:
             extra={
                 "strategy": self.cfg.strategy_name,
                 "circuit_breaker_tripped": tripped,
+                "stop_cooldowns": dict(self.state.stop_cooldowns),
                 "last_cycle_errors": report.errors[-5:],
             },
         )

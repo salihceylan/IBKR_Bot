@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Mapping, Optional
 
 from . import cash_parking
-from .strategy import build_portfolio
 
 try:
     from dotenv import load_dotenv
@@ -70,6 +69,8 @@ _FLAG_ON_VALUES = frozenset({"true", "on", "1", "yes"})
 
 def portfolio_slots(symbols, top_k: int = DEFAULT_PORTFOLIO_TOP_K) -> int:
     """Total sleeve slots in portfolio mode: ETF count + min(top_k, stock count)."""
+    from .strategy import build_portfolio
+
     return int(sum(sleeve.slots for sleeve in build_portfolio(symbols, top_k=top_k)))
 
 
