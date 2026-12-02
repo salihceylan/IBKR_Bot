@@ -4,6 +4,9 @@ Bu dosya, `IBKR_Bot` deposunda çalışan tüm yapay zeka ajanları ve geliştir
 
 ## 1. Finansal Güvenlik ve Mod Kısıtı (Kritik)
 - Varsayılan mod daima **Paper (`IBKR_PAPER=true`)** ve **Salt Okunur (`IBKR_READ_ONLY=true`)** olmalıdır.
+- **Alpaca vs IBKR oturum farkı:** Alpaca'da Paper/Live ayrımı API anahtarları ile yapılırken, **IBKR'de IB Gateway giriş ekranında (kullanıcı adı + parola + IB Key) açıkça `Paper Trading` veya `Live Trading` seçilerek oturum açılır.** Gateway oturum modu ile bot ayarı eşleşmelidir:
+  - Paper Trading oturumu -> `127.0.0.1:4002` + `DU...` hesap
+  - Live Trading oturumu -> `127.0.0.1:4001` + `U...` hesap
 - Kullanıcı açık ve yazılı olarak onay vermedikçe `IBKR_PAPER=false` veya `IBKR_ALLOW_LIVE_ORDERS=true` yapılmaz.
 - Paper modda yalnızca `DU...` hesap ve `4002` portu; Live modda yalnızca `U...` hesap ve `4001` portu kabul edilir.
 - Toplam portföy maruziyeti %100'ü aşamaz; TRY bakiyesi asla USD alım gücü olarak sayılmaz; otomatik FX transferi yapılmaz.

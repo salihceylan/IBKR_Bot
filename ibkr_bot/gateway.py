@@ -1,4 +1,8 @@
-"""Read-only identity check for an authenticated local IB Gateway Paper session."""
+"""Read-only identity check for an authenticated local IB Gateway Paper session.
+
+Note: Unlike Alpaca API keys, IBKR Paper vs Live is selected on the IB Gateway login screen
+(Paper Trading -> 127.0.0.1:4002 + DU... account; Live Trading -> 127.0.0.1:4001 + U... account).
+"""
 
 import re
 import threading

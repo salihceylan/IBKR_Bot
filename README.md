@@ -16,6 +16,8 @@ Bağımsız IBKR algoritmik ticaret uygulaması (`alpaca-py` strateji, risk ve n
 
 ## Kurulum ve Çalıştırma
 
+> **Önemli (IBKR oturum seçimi):** Alpaca'daki gibi API key ile Paper/Live ayrımı yoktur. IBKR'de IB Gateway giriş ekranında (kullanıcı adı + parola + IB Key) **`Paper Trading`** veya **`Live Trading`** modu açıkça seçilerek giriş yapılır. Paper oturumu `127.0.0.1:4002` portunu ve `DU...` hesabını, Live oturumu `127.0.0.1:4001` portunu ve `U...` hesabını açar. Bot, yanlış modla açılmış bir Gateway'e bağlanmamak için hem portu hem hesap önekini zorunlu olarak doğrular.
+
 Python 3.11+ ile proje kökünde ayrı sanal ortam oluşturun:
 
 ```bash
@@ -30,6 +32,17 @@ CLI komutları:
 - `python -m ibkr_bot run-once` — bağlanır, mutabakat yapar, tek döngü çalıştırır ve maskelenmiş `snapshot.json` yayımlar.
 - `python -m ibkr_bot run` — sürekli döngüyü başlatır (varsayılan: Paper + Salt Okunur).
 - `python -m ibkr_bot.telegram` — Telegram izleyicisini başlatır (`/durum`, `/gateway`, `/hesap`, `/pozisyonlar`, `/emirler`, `/durdur`, `/devam`).
+
+## Aşama 1 Manifest ve Geri Yükleme Provası
+
+- Yerel manifest, tutarlı durum/günlük yedeği ve boş dizine geri yükleme + SHA-256 + import + sıfır-emir açılış provası:
+  ```bash
+  python scripts/phase1_baseline.py --source ../alpaca-py --output data/phase1_baseline/backup --secrets-dir data/phase1_baseline/secrets_restricted --restore-dir data/phase1_baseline/restore_drill
+  ```
+- Sunucu envanteri (`alpaca-bot`, `alpaca-bot-live`, `alpaca-dashboard` sağlık/kaynak ölçümü, servis/timer kaydı, Paper+Live manifest ve geri yükleme provası — hiçbir servisi yeniden başlatmaz):
+  ```bash
+  bash scripts/server_phase1_audit.sh
+  ```
 
 ## Testler
 
