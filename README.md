@@ -1,24 +1,41 @@
 # IBKR Bot
 
-Bağımsız IBKR Paper uygulaması. Strateji ve risk hesaplarının ilk sürümü Alpaca projesinden alınmıştır. İlk teslim Telegram izleme, hesap kimliği kontrolü ve çevrimdışı SMA200 önizlemesini kapsar. Otomatik işlem motoru henüz uygulanmadı.
+Bağımsız IBKR algoritmik ticaret uygulaması (`alpaca-py` strateji, risk ve nakit park kurallarıyla birebir eşdeğer). Varsayılan olarak **Paper (`IBKR_PAPER=true`)** ve **Salt Okunur (`IBKR_READ_ONLY=true`)** çalışır.
 
-## Çalıştırma
+## Mimari
 
-Proje kökünde ayrı sanal ortam oluşturun. CSV analizi için bu ortama `pip install -r requirements.txt` ile bağımlılıkları kurun. `python -m ibkr_bot regime SPY.csv` artan tarih sırasındaki tamamlanmış günlük SPY barlarından rejimi okur (sütunlar: `date,close`).
+- `ibkr_bot/strategy.py`, `risk.py`, `cash_parking.py`, `company_info.py`: `alpaca-py` ile birebir aynı saf strateji, risk, v5-S sektör tavanı ve nakit park hesapları.
+- `ibkr_bot/config.py`: Paper/Live port-hesap doğrulaması, çift kilitli Live koruması, hesap bazlı izole veri/günlük yolları (`data/ibkr_<mode>_<account>/`).
+- `ibkr_bot/broker_interface.py`: 4 eşdeğerlik grubunu kapsayan broker sözleşmesi (hesap/seans, veri/rapor, emir/koruma, mutabakat) ve `BRK.B` <-> `BRK B` sembol eşlemesi.
+- `ibkr_bot/ledger.py`: Tek-yazan dosya kilidi + SQLite WAL kalıcı emir defteri; gönderim öncesi `INTENT` + `orderRef`, çift `execId` tekilleştirme, geç komisyon bağlama ve `UNCERTAIN` emirde mükerrer emir engeli.
+- `ibkr_bot/readiness.py`: Başlangıç/yeniden bağlantı hazırlık kapısı ve IBKR `1100`/`1101`/`1102`/`1300` hata kodu durum makinesi + sınırlı watchdog.
+- `ibkr_bot/ibkr_client.py`: Resmi `ibapi` için sınırlı callback kuyruklu adaptör, TRY hariç harcanabilir USD + tahmini ücret kontrolü, parent/child `transmit` bracket/OTO desteği, kısmi dolum bazlı stop koruması ve manuel/bot emir ayrımı.
+- `ibkr_bot/state.py` & `snapshot.py`: Kapsam doğrulamalı atomik durum kaydı ve sır içermeyen maskelenmiş `snapshot.json` + hedef doğrulamalı komut kuyruğu.
+- `ibkr_bot/bot.py`: Tek döngü (`run_once`) ve sürekli döngü (`run_forever`) orkestratörü.
+- `ibkr_bot/telegram.py`: Gateway kapalıyken de ulaşılabilen, yalnızca maskelenmiş özet ve komut kuyruğuyla çalışan Telegram izleyicisi.
 
-Telegram izleyicisi yalnızca standart kütüphane kullanır. Yeni bir BotFather botunun token'ını ve izin verilen özel sohbetin sayısal kimliğini servis ortamına tanımlayın. Mevcut Alpaca token'ını kullanmayın. Yeni bota Telegram'da `/start` yazın. İsteğe bağlı `IBKR_PAPER_ACCOUNT` doğrulama için beklenen DU hesabıdır. Şifre veya IB Key saklanmaz.
+## Kurulum ve Çalıştırma
 
-`python -m ibkr_bot.telegram` ortam değişkenlerini okur. systemd bunları izinleri 600 olan yerel `.env` dosyasından yükler. Komutlar: `/start`, `/yardim`, `/durum`, `/gateway`. Bir bot token'ı için tek poller çalıştırın.
+Python 3.11+ ile proje kökünde ayrı sanal ortam oluşturun:
 
-`python -m ibkr_bot check-paper` ve Telegram `/gateway` doğrulamasının önkoşulları resmi ve uyumlu TWS Python istemcisi, loopback:4002 üzerinde manuel doğrulanmış Paper Gateway ve read-only API ayarıdır. Client ID 71 yalnız bu probe için ayrılır. Gerçek IBKR bağlantısı ilk sürümde saha doğrulaması bekliyor.
+```bash
+python -m venv .venv
+pip install -r requirements-dev.txt
+```
 
-Test: `python -m unittest discover -s tests`. Servis tanımı [deploy/IBKR_bot.service](deploy/IBKR_bot.service) altında; yüklemeden önce kullanıcı ve kurulum yolunu doğrulayın.
+CLI komutları:
+- `python -m ibkr_bot validate-config` — `.env` ayarlarını bağlantı kurmadan doğrular.
+- `python -m ibkr_bot check-paper` — `127.0.0.1:4002` üzerinde beklenen `DU...` Paper hesabını salt okunur doğrular (`clientId=71`).
+- `python -m ibkr_bot regime SPY.csv` — tamamlanmış günlük SPY barlarından (`date,close`) rejimi çevrimdışı hesaplar.
+- `python -m ibkr_bot run-once` — bağlanır, mutabakat yapar, tek döngü çalıştırır ve maskelenmiş `snapshot.json` yayımlar.
+- `python -m ibkr_bot run` — sürekli döngüyü başlatır (varsayılan: Paper + Salt Okunur).
+- `python -m ibkr_bot.telegram` — Telegram izleyicisini başlatır (`/durum`, `/gateway`, `/hesap`, `/pozisyonlar`, `/emirler`, `/durdur`, `/devam`).
 
-## Geçiş sırası
+## Testler
 
-1. Bağımsız kod, çalışma dizini, Telegram kimliği ve Paper bağlantı kontrolü.
-2. Gateway ve Python SDK sürümlerini Paper'da sabitle. Hesap, nakit/para birimleri, pozisyonlar ve açık emirler için salt okunur mutabakat yap.
-3. Kalıcı emir referansları, kısmi dolum, stop koruması ve kopma sonrası mükerrer emir engeli geliştir.
-4. En az 14 takvim günü Paper kabul testleri ve manuel oturum yenilemesi. Live denemesi ve otomatik emir için ayrı kullanıcı onayı gerekir.
+```bash
+python -m pytest -v
+python -m unittest discover -s tests -v
+```
 
-Alpaca Paper ayrı serviste çalışmaya devam eder. Altyapı envanterini içeren tam geçiş belgesi yerel çalışma kopyasında tutulur.
+Servis tanımı [deploy/IBKR_bot.service](deploy/IBKR_bot.service) altındadır. Alpaca Paper kendi servisinde çalışmaya devam eder; yerel sunucu envanteri içeren geçiş belgesi `.gitignore` kapsamındadır.
