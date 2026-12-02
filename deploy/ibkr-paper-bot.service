@@ -1,0 +1,25 @@
+[Unit]
+Description=IBKR Paper Trading Bot Loop (Fail-Closed, Memory-Capped)
+After=ibkr-gateway.service network-online.target
+Wants=ibkr-gateway.service
+ConditionFileNotEmpty=/home/salihceylan/IBKR_bot/.env
+
+[Service]
+Type=simple
+User=salihceylan
+WorkingDirectory=/home/salihceylan/IBKR_bot
+EnvironmentFile=/home/salihceylan/IBKR_bot/.env
+ExecStart=/home/salihceylan/IBKR_bot/.venv/bin/python -m ibkr_bot run
+Restart=on-failure
+RestartSec=20
+MemoryMax=180M
+OOMScoreAdjust=400
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/salihceylan/IBKR_bot/data /home/salihceylan/IBKR_bot/logs
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
