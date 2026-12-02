@@ -34,8 +34,9 @@ def test_screen_session_one_time_redeem_expiry_and_revoke(tmp_path: Path):
     assert cookie_val == sess.session_cookie
     assert remaining == 600
 
-    # Second hit with same entry token MUST fail (one-time)
-    assert redeem_entry_token(sess_file, sess.entry_token, user_agent="Mozilla/5.0", now_fn=lambda: clock[0]) is None
+    # Second hit within short TTL still succeeds (supports Telegram -> Chrome/Safari handoff)
+    redeemed_again = redeem_entry_token(sess_file, sess.entry_token, user_agent="Mozilla/5.0", now_fn=lambda: clock[0])
+    assert redeemed_again is not None and redeemed_again[0] == sess.session_cookie
 
     # Valid cookie verifies cleanly; wrong cookie rejected
     assert verify_session_cookie(sess_file, f"{COOKIE_NAME}={cookie_val}", now_fn=lambda: clock[0]) is True

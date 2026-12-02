@@ -135,13 +135,11 @@ def redeem_entry_token(
     if now >= expires_at:
         revoke_session(session_path)
         return None
-    if bool(raw.get("entry_used", False)):
-        return None
     expected = str(raw.get("entry_token", ""))
     if not expected or not hmac.compare_digest(expected, str(token)):
         return None
 
-    # Mark entry token consumed (one-time) while keeping session_cookie active until expires_at
+    # Record usage timestamp while keeping token valid for retries/browser handoff within its short TTL
     raw["entry_used"] = True
     _atomic_write_json(Path(session_path), raw)
     remaining = max(1, int(expires_at - now))
@@ -220,7 +218,7 @@ def make_handler(session_path: Path, *, url_prefix: str = "/ibkr-vnc"):
                 self.send_header(
                     "Set-Cookie",
                     f"{COOKIE_NAME}={cookie_val}; Path={clean_prefix}/; Max-Age={remaining}; "
-                    f"HttpOnly; Secure; SameSite=Strict",
+                    f"HttpOnly; Secure; SameSite=Lax",
                 )
                 self.send_header("Location", target)
                 self.send_header("Cache-Control", "no-store")
