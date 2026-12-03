@@ -8,8 +8,8 @@ Type=simple
 User=salihceylan
 WorkingDirectory=/home/salihceylan/Jts/ibgateway
 Environment=DISPLAY=:99
-ExecStart=/home/salihceylan/Jts/ibgateway/ibgateway
-Restart=on-failure
+ExecStart=/bin/bash /home/salihceylan/IBKR_bot/deploy/start_ibgateway.sh
+Restart=always
 RestartSec=30
 MemoryMax=700M
 OOMScoreAdjust=500

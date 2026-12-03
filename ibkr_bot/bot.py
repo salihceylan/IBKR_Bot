@@ -1103,6 +1103,50 @@ class IBKRTradingBot:
         self._save_state()
         return report
 
+    def _publish_disconnected_snapshot(self, error_text: str) -> None:
+        uncertain_dicts = [
+            {
+                "order_ref": o.order_ref,
+                "symbol": o.symbol,
+                "side": o.side,
+                "qty": o.qty,
+                "notes": o.notes,
+            }
+            for o in self.ledger.list_uncertain_orders()
+        ]
+        prev = SnapshotPublisher.read(self.cfg.snapshot_path)
+        acct_info = prev.get("account") if isinstance(prev, dict) else None
+        positions = prev.get("positions") if isinstance(prev, dict) and isinstance(prev.get("positions"), dict) else {}
+        open_orders = prev.get("open_orders") if isinstance(prev, dict) and isinstance(prev.get("open_orders"), list) else []
+        self.snapshot_publisher.publish(
+            readiness=self.broker.readiness.to_status_dict(self._now()),
+            account_info=acct_info,
+            positions=positions,
+            open_orders=open_orders,
+            uncertain_orders=uncertain_dicts,
+            manual_pause=self.broker.readiness.manual_pause,
+            regime_on=self.state.regime_on,
+            extra={
+                "strategy": self.cfg.strategy_name,
+                "stop_cooldowns": dict(self.state.stop_cooldowns),
+                "last_cycle_errors": [error_text],
+            },
+        )
+
+    def _ensure_connected(self) -> bool:
+        """Ensure Gateway transport is connected; reconnect cleanly and publish disconnected snapshot on failure."""
+        if self.broker.transport.is_connected():
+            return True
+        try:
+            self.broker.connect()
+            return True
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            self.broker.readiness.mark_disconnected(err_msg)
+            self._publish_disconnected_snapshot(err_msg)
+            logger.warning(f"[WARN] IB Gateway unreachable ({err_msg}); will retry next cycle.")
+            return False
+
     def run_forever(self) -> None:
         _configure_stdio()
 
@@ -1115,13 +1159,14 @@ class IBKRTradingBot:
             except (OSError, ValueError):
                 pass
 
-        self.broker.connect()
         try:
             while not self._stop_requested:
-                try:
-                    self.run_once()
-                except Exception as exc:
-                    logger.error(f"[ERR] Cycle error: {type(exc).__name__}: {exc}")
+                self._drain_commands()
+                if self._ensure_connected():
+                    try:
+                        self.run_once()
+                    except Exception as exc:
+                        logger.error(f"[ERR] Cycle error: {type(exc).__name__}: {exc}")
                 deadline = time.monotonic() + self.cfg.check_interval
                 while not self._stop_requested and time.monotonic() < deadline:
                     self._drain_commands()

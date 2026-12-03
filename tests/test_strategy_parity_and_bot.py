@@ -222,3 +222,50 @@ def test_state_and_command_queue_isolation_reject_wrong_scope(tmp_path: Path):
     q_paper.enqueue("pause")
     # Live consumer must NOT execute a command targeted at Paper!
     assert q_live.drain_matching() == []
+
+
+def test_bot_ensure_connected_handles_disconnect_and_reconnects(tmp_path: Path):
+    cfg = Config.from_env(
+        {
+            "IBKR_PAPER": "true",
+            "IBKR_READ_ONLY": "true",
+            "IBKR_ACCOUNT": "DU1234567",
+            "STRATEGY": "portfolio",
+            "TRADING_SYMBOLS": "SPY,QQQ,NVDA",
+            "PORTFOLIO_TOP_K": "1",
+        },
+        runtime_root=tmp_path,
+    )
+    tr = FakeIBKRTransport(usd_cash=50_000.0, equity=50_000.0)
+    for sym in ("SPY", "QQQ", "NVDA"):
+        tr.bars[sym] = _synthetic_ohlcv(100.0, 0.002, 270)
+
+    fixed_now = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)
+    ledger = OrderLedger(cfg.ledger_path, lock_path=cfg.lock_path)
+    broker = IBKRBroker(cfg, ledger=ledger, transport=tr, now_fn=lambda: fixed_now)
+    bot = IBKRTradingBot(cfg, broker=broker, ledger=ledger, now_fn=lambda: fixed_now)
+    try:
+        # 1. Simulate Gateway unreachable during connect() -> marks disconnected & publishes snapshot
+        orig_connect = tr.connect
+
+        def _failing_connect(*args, **kwargs):
+            raise ConnectionRefusedError("port 4002 closed")
+
+        tr.connect = _failing_connect  # type: ignore[method-assign]
+        assert bot._ensure_connected() is False
+        assert bot.broker.readiness.connected is False
+        snap_down = SnapshotPublisher.read(cfg.snapshot_path)
+        assert snap_down is not None
+        assert "gateway_disconnected" in snap_down["readiness"]["blocking_reasons"]
+
+        # 2. Gateway recovers -> _ensure_connected() reconnects and cycle succeeds
+        tr.connect = orig_connect  # type: ignore[method-assign]
+        assert bot._ensure_connected() is True
+        report = bot.run_once()
+        assert report.ready_for_new_orders is True
+        snap_up = SnapshotPublisher.read(cfg.snapshot_path)
+        assert snap_up is not None
+        assert snap_up["readiness"]["connected"] is True
+    finally:
+        bot.close()
+        ledger.close()
