@@ -382,3 +382,20 @@ def test_unfinished_today_daily_bar_is_dropped_during_open_session(tmp_path: Pat
         assert str(df.index[-1])[:10] == "2026-12-01"
     finally:
         ledger.close()
+
+
+def test_stale_disconnected_event_does_not_poison_live_connection(tmp_path: Path):
+    tr = FakeIBKRTransport()
+    tr.events.append({"type": "disconnected"})
+    broker, _, ledger = _make_broker(tmp_path, read_only=True, transport=tr)
+    try:
+        broker.connect()
+        assert tr.is_connected() is True
+        assert broker.readiness.connected is True
+        assert broker.readiness.account_verified is True
+        tr.events.append({"type": "disconnected"})
+        broker.reconcile()
+        assert broker.readiness.connected is True
+        assert broker.readiness.account_verified is True
+    finally:
+        ledger.close()

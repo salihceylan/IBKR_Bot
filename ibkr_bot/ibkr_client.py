@@ -188,6 +188,7 @@ class TwsApiTransport:
             raise BrokerError("Official TWS Python API ('ibapi') is required for live Gateway transport") from exc
 
         transport = self
+        self.drain_events()
         handshake_done = threading.Event()
         ready_state = {"next_id": None, "accounts": None}
 
@@ -242,7 +243,8 @@ class TwsApiTransport:
                 )
 
             def connectionClosed(self):
-                transport._push_event({"type": "disconnected"})
+                if transport._client is self:
+                    transport._push_event({"type": "disconnected"})
                 handshake_done.set()
 
             def contractDetails(self, reqId, contractDetails):
@@ -651,8 +653,9 @@ class IBKRBroker:
                 if action != ConnectionAction.NONE:
                     actions.append(action)
             elif etype == "disconnected":
-                self.readiness.mark_disconnected("Gateway connection closed")
-                actions.append(ConnectionAction.RECONNECT)
+                if not self.transport.is_connected():
+                    self.readiness.mark_disconnected("Gateway connection closed")
+                    actions.append(ConnectionAction.RECONNECT)
             elif etype == "execution":
                 fill: FillRecord = event["fill"]
                 self._ingest_fill(fill)
