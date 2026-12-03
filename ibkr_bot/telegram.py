@@ -322,10 +322,18 @@ def main():
                 watchdog.check()
             except Exception:
                 pass
+            try:
+                raise_ibkr_gateway_window(only_if_hidden=True)
+            except Exception:
+                pass
             delay = 2
         except (OSError, ValueError, RuntimeError):
             try:
                 watchdog.check()
+            except Exception:
+                pass
+            try:
+                raise_ibkr_gateway_window(only_if_hidden=True)
             except Exception:
                 pass
             print("[WARN] Telegram temporarily unavailable", flush=True)

@@ -17,6 +17,8 @@ _WINDOW_LINE_RE = re.compile(r'^\s*(0x[0-9a-fA-F]+)\s+"([^"]*)"')
 _CLIENT_MESSAGE = 33
 _SUBSTRUCTURE_NOTIFY_MASK = 1 << 19
 _SUBSTRUCTURE_REDIRECT_MASK = 1 << 20
+_NET_WM_STATE_REMOVE = 0
+_NET_WM_STATE_ADD = 1
 
 
 class _XClientMessageData(ctypes.Union):
@@ -59,12 +61,58 @@ def _parse_matching_window_ids(xwininfo_output: str, needles: Iterable[str]) -> 
     return []
 
 
+def _is_window_viewable(xwininfo_id_output: str) -> bool:
+    return "Map State: IsViewable" in (xwininfo_id_output or "")
+
+
+def _any_window_viewable(wids: Iterable[int], *, display: str, timeout: float) -> bool:
+    for wid in wids:
+        try:
+            proc = subprocess.run(
+                ["xwininfo", "-display", display, "-id", hex(wid)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0 and _is_window_viewable(proc.stdout):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _send_wm_state(x11, dpy, root, wid: int, state_atom: int, action: int, prop_atom: int) -> None:
+    if not (state_atom and prop_atom):
+        return
+    ev = _XEvent()
+    ev.xclient.type = _CLIENT_MESSAGE
+    ev.xclient.display = dpy
+    ev.xclient.window = wid
+    ev.xclient.message_type = state_atom
+    ev.xclient.format = 32
+    ev.xclient.data.l[0] = action
+    ev.xclient.data.l[1] = prop_atom
+    ev.xclient.data.l[2] = 0
+    ev.xclient.data.l[3] = 2  # source indication: pager/external tool
+    x11.XSendEvent(
+        dpy,
+        root,
+        0,
+        _SUBSTRUCTURE_REDIRECT_MASK | _SUBSTRUCTURE_NOTIFY_MASK,
+        ctypes.byref(ev),
+    )
+
+
 def raise_ibkr_gateway_window(
     display: str = ":99",
     title_substring: str = "IBKR Gateway",
     timeout: float = 3.0,
+    *,
+    keep_above: bool = True,
+    only_if_hidden: bool = False,
 ) -> bool:
-    """Restore (unminimize) and raise matching IBKR Gateway X11 window(s) if present."""
+    """Restore (unminimize), keep on top, and raise matching IBKR Gateway X11 window(s)."""
     try:
         proc = subprocess.run(
             ["xwininfo", "-display", display, "-root", "-tree"],
@@ -81,6 +129,9 @@ def raise_ibkr_gateway_window(
             (title_substring, "Interactive Brokers", "Gateway"),
         )
         if not wids:
+            return False
+
+        if only_if_hidden and _any_window_viewable(wids, display=display, timeout=timeout):
             return False
 
         x11 = ctypes.CDLL("libX11.so.6")
@@ -112,8 +163,14 @@ def raise_ibkr_gateway_window(
         try:
             root = x11.XDefaultRootWindow(dpy)
             active_atom = x11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+            wm_state_atom = x11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+            above_atom = x11.XInternAtom(dpy, b"_NET_WM_STATE_ABOVE", 0)
+            hidden_atom = x11.XInternAtom(dpy, b"_NET_WM_STATE_HIDDEN", 0)
             for wid in wids:
                 x11.XMapRaised(dpy, wid)
+                _send_wm_state(x11, dpy, root, wid, wm_state_atom, _NET_WM_STATE_REMOVE, hidden_atom)
+                if keep_above:
+                    _send_wm_state(x11, dpy, root, wid, wm_state_atom, _NET_WM_STATE_ADD, above_atom)
                 if active_atom:
                     ev = _XEvent()
                     ev.xclient.type = _CLIENT_MESSAGE

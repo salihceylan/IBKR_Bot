@@ -24,6 +24,7 @@ for _ in $(seq 1 30); do
   sleep 0.2
 done
 
+bash "${BOT_ROOT}/deploy/configure_openbox_keep_gateway_visible.sh" || true
 openbox &
 sleep 0.5
 

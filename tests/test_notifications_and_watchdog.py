@@ -21,7 +21,7 @@ from ibkr_bot.notifier import SnapshotWatchdog, TelegramNotifier
 from ibkr_bot.snapshot import SnapshotPublisher
 from ibkr_bot.state import BotState
 from ibkr_bot.telegram import _format_status, handle as telegram_handle
-from ibkr_bot.x11_raise import _parse_matching_window_ids
+from ibkr_bot.x11_raise import _is_window_viewable, _parse_matching_window_ids
 from tests.test_ibkr_adapter import FakeIBKRTransport
 
 
@@ -398,6 +398,8 @@ def test_state_backward_compatibility_and_xwininfo_parser(tmp_path: Path):
         '     0x200001 "Openbox": ()  10x10+0+0  +0+0\n'
     )
     assert _parse_matching_window_ids(sample_tree, ("IBKR Gateway",)) == [0x400007]
+    assert _is_window_viewable("  Map State: IsViewable\n") is True
+    assert _is_window_viewable("  Map State: IsUnMapped\n") is False
 
 
 def test_telegram_and_notifier_import_zero_numpy_pandas():
