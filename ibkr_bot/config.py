@@ -165,6 +165,8 @@ class Config:
     # Telegram (secrets excluded from repr)
     telegram_bot_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
+    disconnect_alert_seconds: int = 180
+    watchdog_stale_seconds: int = 300
 
     # Runtime storage root (isolated per mode + account)
     runtime_root: Path = field(default_factory=lambda: PROJECT_ROOT)
@@ -246,6 +248,8 @@ class Config:
             fractional_shares=parse_flag(get("FRACTIONAL_SHARES", "false")),
             telegram_bot_token=get("IBKR_TELEGRAM_TOKEN", "").strip(),
             telegram_chat_id=get("IBKR_TELEGRAM_CHAT_ID", "").strip(),
+            disconnect_alert_seconds=_parse_int(get("IBKR_DISCONNECT_ALERT_SECONDS", "180"), 180),
+            watchdog_stale_seconds=_parse_int(get("IBKR_WATCHDOG_STALE_SECONDS", "300"), 300),
             runtime_root=runtime_root if runtime_root is not None else PROJECT_ROOT,
         )
 
@@ -397,6 +401,10 @@ class Config:
 
         if self.telegram_chat_id and not _CHAT_ID_RE.fullmatch(self.telegram_chat_id):
             errors.append("telegram_chat_id must be a positive private chat ID")
+        if not (_is_int(self.disconnect_alert_seconds) and self.disconnect_alert_seconds >= 30):
+            errors.append(f"disconnect_alert_seconds must be >= 30; got {self.disconnect_alert_seconds!r}")
+        if not (_is_int(self.watchdog_stale_seconds) and self.watchdog_stale_seconds >= 60):
+            errors.append(f"watchdog_stale_seconds must be >= 60; got {self.watchdog_stale_seconds!r}")
 
         if self.cash_parking_symbol:
             if not cash_parking.valid_symbol(self.cash_parking_symbol):

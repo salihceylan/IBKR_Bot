@@ -12,35 +12,65 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from . import company_info, profit_report, trade_journal
-from .config import Config, PROJECT_ROOT
+from .config import Config, PROJECT_ROOT, mask_account
 from .gateway import check_paper_account
+from .notifier import SnapshotWatchdog, TelegramNotifier, _parse_iso_utc
 from .screen_auth import DEFAULT_TTL_SECONDS, issue_session, revoke_session
 from .snapshot import CommandQueue, SnapshotPublisher
+from .x11_raise import raise_ibkr_gateway_window
 
 
-def _format_status(snapshot: Optional[dict]) -> str:
+def _format_age(published_at: Optional[str], *, now: Optional[datetime] = None) -> str:
+    dt = _parse_iso_utc(published_at)
+    if dt is None:
+        return "-"
+    cur = now or datetime.now(timezone.utc)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=timezone.utc)
+    else:
+        cur = cur.astimezone(timezone.utc)
+    secs = max(0, int((cur - dt).total_seconds()))
+    if secs < 90:
+        return f"{secs} sn önce"
+    mins = secs // 60
+    if mins >= 5:
+        return f"{mins} dk önce (GECİKMELİ)"
+    return f"{mins} dk önce"
+
+
+def _format_status(snapshot: Optional[dict], *, now: Optional[datetime] = None) -> str:
     if not snapshot:
-        return "IBKR Paper izleyicisi çalışıyor. Otomatik emir kapalı. Bağlantı kontrolü: /gateway"
+        return "IBKR Paper izleyicisi çalışıyor. Henüz bot durumu yayımlanmadı. Kontrol: /gateway"
     mode = str(snapshot.get("mode", "paper")).upper()
     acct = snapshot.get("account_masked", "UNSET")
     ro = "SALT OKUNUR" if snapshot.get("read_only", True) else "EMİR AÇIK"
     paused = "DURAKLATILDI" if snapshot.get("manual_pause") else "AKTİF"
     readiness = snapshot.get("readiness") or {}
+    connected = bool(readiness.get("connected"))
+    conn_txt = "BAĞLI" if connected else "KOPUK"
     ready = "HAZIR" if readiness.get("ready_for_new_orders") else "HAZIR DEĞİL"
     reasons = readiness.get("blocking_reasons") or []
     reason_txt = f" ({', '.join(reasons)})" if reasons else ""
     uncertain = len(snapshot.get("uncertain_orders") or [])
-    return (
-        f"IBKR {mode} [{acct}] | {ro} | {paused}\n"
-        f"Durum: {ready}{reason_txt}\n"
-        f"Belirsiz emir: {uncertain} | Güncelleme: {snapshot.get('published_at', '-')}"
-    )
+    extra = snapshot.get("extra") or {}
+    mkt_val = extra.get("market_open")
+    mkt_txt = "AÇIK" if mkt_val is True else ("KAPALI" if mkt_val is False else "-")
+    age_txt = _format_age(snapshot.get("published_at"), now=now)
+    lines = [
+        f"IBKR {mode} [{acct}] | {ro} | {paused}",
+        f"Gateway: {conn_txt} | Borsa: {mkt_txt} | Durum: {ready}{reason_txt}",
+        f"Belirsiz emir: {uncertain} | Son nabız: {age_txt} ({snapshot.get('published_at', '-')})",
+    ]
+    if not connected:
+        lines.append("Yeniden giriş ekranı için: /ekran")
+    return "\n".join(lines)
 
 
 def _format_account(snapshot: Optional[dict]) -> str:
@@ -131,6 +161,7 @@ def handle(
     screen_ttl_seconds: int = DEFAULT_TTL_SECONDS,
     journal_dir: Optional[Path] = None,
     equity_history_path: Optional[Path] = None,
+    raise_window_fn: Optional[Callable[[], bool]] = None,
 ):
     chat = message.get("chat", {})
     if chat.get("type") != "private" or str(chat.get("id")) != chat_id:
@@ -167,6 +198,11 @@ def handle(
         base = (screen_base_url or "").strip().rstrip("/")
         if not base or screen_session_path is None:
             return "Ekran erişim adresi (IBKR_SCREEN_BASE_URL) henüz yapılandırılmadı."
+        try:
+            raiser = raise_window_fn or raise_ibkr_gateway_window
+            raiser()
+        except Exception:
+            pass
         sess = issue_session(screen_session_path, ttl_seconds=screen_ttl_seconds)
         mins = max(1, int(screen_ttl_seconds // 60))
         return (
@@ -240,6 +276,15 @@ def main():
     screen_base_url = os.getenv("IBKR_SCREEN_BASE_URL", "").strip()
     screen_session_path = PROJECT_ROOT / "data" / "screen_session.json"
 
+    notifier = TelegramNotifier(token, chat_id)
+    watchdog = SnapshotWatchdog(
+        snapshot_path,
+        notifier,
+        stale_seconds=cfg.watchdog_stale_seconds,
+        mode=cfg.mode_label,
+        account_masked=mask_account(cfg.account),
+    )
+
     def call(method, **params):
         url = f"https://api.telegram.org/bot{token}/{method}"
         with urlopen(url, data=urlencode(params).encode(), timeout=35) as response:
@@ -273,8 +318,16 @@ def main():
                 if reply:
                     call("sendMessage", chat_id=chat_id, text=reply, disable_web_page_preview="true")
                 offset = update["update_id"] + 1
+            try:
+                watchdog.check()
+            except Exception:
+                pass
             delay = 2
         except (OSError, ValueError, RuntimeError):
+            try:
+                watchdog.check()
+            except Exception:
+                pass
             print("[WARN] Telegram temporarily unavailable", flush=True)
             time.sleep(delay)
             delay = min(60, delay * 2)

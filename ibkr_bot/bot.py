@@ -19,16 +19,17 @@ import signal
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 from zoneinfo import ZoneInfo
 
 from . import cash_parking, company_info, trade_journal
 from .broker_interface import BrokerError, ReadOnlyModeError, UncertainOrderError
-from .config import Config, EXIT_MODE_BRACKET, STRATEGY_PORTFOLIO
+from .config import Config, EXIT_MODE_BRACKET, STRATEGY_PORTFOLIO, mask_account
 from .ibkr_client import IBKRBroker
 from .ledger import OrderLedger
+from .notifier import TelegramNotifier
 from .risk import (
     CircuitBreaker,
     SameDayGuard,
@@ -60,6 +61,8 @@ from .strategy import (
 MARKET_TZ = ZoneInfo("America/New_York")
 BARS_LIMIT = 270
 TOPUP_THRESHOLD_PP = 1.0
+EARLIEST_EARLY_CLOSE_ET = dt_time(13, 0)
+CLOSE_CONFIRM_CYCLES = 2
 logger = logging.getLogger("ibkr_bot")
 
 
@@ -114,6 +117,7 @@ class IBKRTradingBot:
         broker: Optional[IBKRBroker] = None,
         ledger: Optional[OrderLedger] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
+        notifier: Optional[TelegramNotifier] = None,
     ):
         errors = cfg.validate()
         if errors:
@@ -170,6 +174,14 @@ class IBKRTradingBot:
             self.max_positions = cfg.max_open_positions
             self.strategy = build_strategy(cfg.strategy_name)
 
+        self.notifier = (
+            notifier
+            if notifier is not None
+            else TelegramNotifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        )
+        self._online_announced: bool = False
+        self._disconnected_since: Optional[datetime] = None
+        self._closed_cycles_streak: int = 0
         self._stop_requested = False
 
     def close(self) -> None:
@@ -224,6 +236,14 @@ class IBKRTradingBot:
             order_id=order_id,
             details=details,
             when=self._now(),
+        )
+        self.notifier.notify_trade(
+            mode=self.cfg.mode_label,
+            action=action,
+            symbol=symbol,
+            qty=qty,
+            price=price,
+            reason=reason,
         )
 
     def _drain_commands(self) -> None:
@@ -1095,13 +1115,136 @@ class IBKRTradingBot:
             regime_on=self.state.regime_on,
             extra={
                 "strategy": self.cfg.strategy_name,
+                "market_open": market_open,
                 "circuit_breaker_tripped": tripped,
                 "stop_cooldowns": dict(self.state.stop_cooldowns),
                 "last_cycle_errors": report.errors[-5:],
             },
         )
+        effective_connected = bool(self.broker.transport.is_connected() and self.broker.readiness.connected)
+        if effective_connected:
+            self._notify_connectivity_ok(
+                acct=acct,
+                positions=positions,
+                open_orders=open_orders,
+                market_open=market_open,
+            )
+        else:
+            self._notify_connectivity_lost(
+                self.broker.readiness.last_error_message or "IB Gateway disconnected (1100)"
+            )
+        self._notify_market_session_events(
+            today=today,
+            market_open=market_open,
+            acct=acct,
+            positions=positions,
+            open_orders=open_orders,
+        )
         self._save_state()
         return report
+
+    def _notify_connectivity_lost(self, reason: str) -> None:
+        now = self._now()
+        if self._disconnected_since is None:
+            self._disconnected_since = now
+        elapsed = max(0.0, (now - self._disconnected_since).total_seconds())
+        if elapsed >= self.cfg.disconnect_alert_seconds and not self.state.disconnect_alert_sent:
+            self.notifier.notify_disconnected(
+                mode=self.cfg.mode_label,
+                account_masked=mask_account(self.cfg.account),
+                minutes_down=elapsed / 60.0,
+                reason=reason,
+            )
+            self.state.disconnect_alert_sent = True
+            self._save_state()
+
+    def _notify_connectivity_ok(
+        self,
+        *,
+        acct: dict,
+        positions: dict,
+        open_orders: list,
+        market_open: bool,
+    ) -> None:
+        if self.state.disconnect_alert_sent:
+            self.notifier.notify_online(
+                mode=self.cfg.mode_label,
+                account_masked=mask_account(self.cfg.account),
+                strategy=self.cfg.strategy_name,
+                market_open=market_open,
+                regime_on=self.state.regime_on,
+                pos_count=len(positions),
+                order_count=len(open_orders),
+                equity=float(acct.get("equity", 0.0)),
+                recovered=True,
+            )
+            self.state.disconnect_alert_sent = False
+            self._disconnected_since = None
+            self._online_announced = True
+        elif not self._online_announced:
+            self.notifier.notify_online(
+                mode=self.cfg.mode_label,
+                account_masked=mask_account(self.cfg.account),
+                strategy=self.cfg.strategy_name,
+                market_open=market_open,
+                regime_on=self.state.regime_on,
+                pos_count=len(positions),
+                order_count=len(open_orders),
+                equity=float(acct.get("equity", 0.0)),
+                recovered=False,
+            )
+            self._disconnected_since = None
+            self._online_announced = True
+        else:
+            self._disconnected_since = None
+
+    def _notify_market_session_events(
+        self,
+        *,
+        today: date,
+        market_open: bool,
+        acct: dict,
+        positions: dict,
+        open_orders: list,
+    ) -> None:
+        today_iso = today.isoformat()
+        if market_open:
+            self._closed_cycles_streak = 0
+            if self.state.last_open_announce_day != today_iso:
+                self.notifier.notify_market_opened(
+                    mode=self.cfg.mode_label,
+                    account_masked=mask_account(self.cfg.account),
+                    equity=float(acct.get("equity", 0.0)),
+                    regime_on=self.state.regime_on,
+                    pos_count=len(positions),
+                )
+                self.state.last_open_announce_day = today_iso
+            return
+
+        session = self.broker.get_session(today)
+        now_et = self._market_now().time()
+        if (
+            session is not None
+            and session.is_trading_day
+            and now_et >= EARLIEST_EARLY_CLOSE_ET
+            and self.state.last_open_announce_day == today_iso
+        ):
+            self._closed_cycles_streak += 1
+            if (
+                self._closed_cycles_streak >= CLOSE_CONFIRM_CYCLES
+                and self.state.last_close_announce_day != today_iso
+            ):
+                self.notifier.notify_market_closed(
+                    mode=self.cfg.mode_label,
+                    account_masked=mask_account(self.cfg.account),
+                    equity=float(acct.get("equity", 0.0)),
+                    spendable_usd=float(acct.get("spendable_usd", 0.0)),
+                    pos_count=len(positions),
+                    order_count=len(open_orders),
+                )
+                self.state.last_close_announce_day = today_iso
+        else:
+            self._closed_cycles_streak = 0
 
     def _publish_disconnected_snapshot(self, error_text: str) -> None:
         uncertain_dicts = [
@@ -1144,6 +1287,7 @@ class IBKRTradingBot:
             err_msg = f"{type(exc).__name__}: {exc}"
             self.broker.readiness.mark_disconnected(err_msg)
             self._publish_disconnected_snapshot(err_msg)
+            self._notify_connectivity_lost(err_msg)
             logger.warning(f"[WARN] IB Gateway unreachable ({err_msg}); will retry next cycle.")
             return False
 
@@ -1166,7 +1310,16 @@ class IBKRTradingBot:
                     try:
                         self.run_once()
                     except Exception as exc:
-                        logger.error(f"[ERR] Cycle error: {type(exc).__name__}: {exc}")
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                        logger.error(f"[ERR] Cycle error: {err_msg}")
+                        if isinstance(exc, (BrokerError, OSError, TimeoutError)) or not self.broker.transport.is_connected():
+                            try:
+                                self.broker.disconnect()
+                            except Exception:
+                                pass
+                            self.broker.readiness.mark_disconnected(err_msg)
+                            self._publish_disconnected_snapshot(err_msg)
+                            self._notify_connectivity_lost(err_msg)
                 deadline = time.monotonic() + self.cfg.check_interval
                 while not self._stop_requested and time.monotonic() < deadline:
                     self._drain_commands()

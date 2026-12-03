@@ -54,6 +54,9 @@ class BotState:
     circuit_breaker: dict[str, Any] = field(default_factory=dict)
     same_day_guard: dict[str, Any] = field(default_factory=dict)
     last_park_day: Optional[str] = None
+    last_open_announce_day: Optional[str] = None
+    last_close_announce_day: Optional[str] = None
+    disconnect_alert_sent: bool = False
     updated_at: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -72,6 +75,9 @@ class BotState:
             "circuit_breaker": dict(self.circuit_breaker),
             "same_day_guard": dict(self.same_day_guard),
             "last_park_day": self.last_park_day,
+            "last_open_announce_day": self.last_open_announce_day,
+            "last_close_announce_day": self.last_close_announce_day,
+            "disconnect_alert_sent": bool(self.disconnect_alert_sent),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -113,5 +119,8 @@ class BotState:
             circuit_breaker=dict(raw.get("circuit_breaker") or {}),
             same_day_guard=dict(raw.get("same_day_guard") or {}),
             last_park_day=raw.get("last_park_day"),
+            last_open_announce_day=raw.get("last_open_announce_day"),
+            last_close_announce_day=raw.get("last_close_announce_day"),
+            disconnect_alert_sent=bool(raw.get("disconnect_alert_sent", False)),
             updated_at=raw.get("updated_at"),
         )
