@@ -148,3 +148,140 @@ def format_profit_report(summary: Optional[dict[str, Any]]) -> str:
         f"- Başlangıçtan beri ({since['base_day']}): {s_sign}${since['delta_usd']:,.2f} ({s_sign}{since['delta_pct']:.2f}%)"
     )
     return "\n".join(lines)
+
+
+def is_last_trading_day_of_week(today: date, next_trading_day: date) -> bool:
+    """True when `next_trading_day` enters a strictly later ISO week (or year)."""
+    return next_trading_day.isocalendar()[:2] > today.isocalendar()[:2]
+
+
+def is_last_trading_day_of_month(today: date, next_trading_day: date) -> bool:
+    """True when `next_trading_day` enters a strictly later calendar month."""
+    return (next_trading_day.year, next_trading_day.month) > (today.year, today.month)
+
+
+def compute_performance_metrics(
+    points: list[tuple[date, float]],
+    *,
+    current_equity: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """Compute cumulative return, peak equity, max drawdown, current drawdown, best/worst day."""
+    series = list(points)
+    cur = _finite(current_equity)
+    if cur is not None and cur > 0:
+        if not series:
+            return None
+        last_day, _ = series[-1]
+        today_ny = datetime.now(NEW_YORK).date()
+        if today_ny > last_day:
+            series.append((today_ny, cur))
+        else:
+            series[-1] = (last_day, cur)
+    if len(series) < 2:
+        if not series:
+            return None
+        d0, eq0 = series[0]
+        return {
+            "start_day": d0.isoformat(),
+            "end_day": d0.isoformat(),
+            "days_tracked": 1,
+            "start_equity": eq0,
+            "current_equity": eq0,
+            "peak_equity": eq0,
+            "total_return_usd": 0.0,
+            "total_return_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "current_drawdown_pct": 0.0,
+            "best_day": None,
+            "worst_day": None,
+        }
+
+    start_day, start_eq = series[0]
+    end_day, end_eq = series[-1]
+    peak = start_eq
+    max_dd = 0.0
+    best_day: Optional[tuple[str, float]] = None
+    worst_day: Optional[tuple[str, float]] = None
+
+    prev_eq = start_eq
+    for idx, (day, eq) in enumerate(series):
+        if eq > peak:
+            peak = eq
+        dd = ((eq - peak) / peak) * 100.0 if peak > 0 else 0.0
+        if dd < max_dd:
+            max_dd = dd
+        if idx > 0 and prev_eq > 0:
+            chg = ((eq - prev_eq) / prev_eq) * 100.0
+            if best_day is None or chg > best_day[1]:
+                best_day = (day.isoformat(), chg)
+            if worst_day is None or chg < worst_day[1]:
+                worst_day = (day.isoformat(), chg)
+        prev_eq = eq
+
+    cur_dd = ((end_eq - peak) / peak) * 100.0 if peak > 0 else 0.0
+    tot_usd = end_eq - start_eq
+    tot_pct = (tot_usd / start_eq) * 100.0 if start_eq > 0 else 0.0
+    return {
+        "start_day": start_day.isoformat(),
+        "end_day": end_day.isoformat(),
+        "days_tracked": len(series),
+        "start_equity": start_eq,
+        "current_equity": end_eq,
+        "peak_equity": peak,
+        "total_return_usd": tot_usd,
+        "total_return_pct": tot_pct,
+        "max_drawdown_pct": max_dd,
+        "current_drawdown_pct": cur_dd,
+        "best_day": best_day,
+        "worst_day": worst_day,
+    }
+
+
+def format_performance_report(metrics: Optional[dict[str, Any]]) -> str:
+    if not metrics:
+        return "Henüz performans istatistiği için yeterli özkaynak geçmişi yok."
+    sign = "+" if metrics["total_return_usd"] >= 0 else ""
+    lines = [
+        f"Performans Özeti ({metrics['start_day']} → {metrics['end_day']}, {metrics['days_tracked']} gün):",
+        f"Güncel Özkaynak: ${metrics['current_equity']:,.2f} (Zirve: ${metrics['peak_equity']:,.2f})",
+        f"Toplam Getiri: {sign}${metrics['total_return_usd']:,.2f} ({sign}{metrics['total_return_pct']:.2f}%)",
+        f"Maks. Düşüş (MaxDD): {metrics['max_drawdown_pct']:.2f}% | Güncel Düşüş: {metrics['current_drawdown_pct']:.2f}%",
+    ]
+    if metrics.get("best_day"):
+        bd_day, bd_pct = metrics["best_day"]
+        lines.append(f"En İyi Gün: {bd_day} ({bd_pct:+.2f}%)")
+    if metrics.get("worst_day"):
+        wd_day, wd_pct = metrics["worst_day"]
+        lines.append(f"En Kötü Gün: {wd_day} ({wd_pct:+.2f}%)")
+    return "\n".join(lines)
+
+
+def format_period_report(
+    kind: str,
+    summary: Optional[dict[str, Any]],
+    *,
+    mode: str,
+    account_masked: str,
+    pos_count: int,
+) -> str:
+    mode_up = (mode or "paper").upper()
+    title = "HAFTALIK K/Z RAPORU" if kind == "hafta" else "AYLIK K/Z RAPORU"
+    if not summary:
+        return f"IBKR {mode_up} [{account_masked}] — {title}\nYeterli özkaynak verisi henüz birikmedi."
+    target_prefix = "Bu hafta" if kind == "hafta" else "Bu ay"
+    row = next((r for r in summary["periods"] if target_prefix in str(r.get("label", ""))), None)
+    lines = [
+        f"IBKR {mode_up} [{account_masked}] — {title} ({summary['as_of']})",
+        f"Özkaynak: ${summary['current_equity']:,.2f} | Açık pozisyon: {pos_count}",
+    ]
+    if row is not None:
+        sign = "+" if row["delta_usd"] >= 0 else ""
+        lines.append(
+            f"Dönem Sonucu ({row['base_day']} → {summary['as_of']}): {sign}${row['delta_usd']:,.2f} ({sign}{row['delta_pct']:.2f}%)"
+        )
+    since = summary["since_start"]
+    s_sign = "+" if since["delta_usd"] >= 0 else ""
+    lines.append(
+        f"Başlangıçtan Beri ({since['base_day']}): {s_sign}${since['delta_usd']:,.2f} ({s_sign}{since['delta_pct']:.2f}%)"
+    )
+    return "\n".join(lines)

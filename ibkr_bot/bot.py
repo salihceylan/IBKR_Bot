@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 from zoneinfo import ZoneInfo
 
-from . import cash_parking, company_info, trade_journal
+from . import cash_parking, company_info, news_ai, news_feed, news_log, news_rules, peer_compare, profit_report, trade_journal
 from .broker_interface import BrokerError, ReadOnlyModeError, UncertainOrderError
 from .config import Config, EXIT_MODE_BRACKET, STRATEGY_PORTFOLIO, mask_account
 from .ibkr_client import IBKRBroker
@@ -118,6 +118,7 @@ class IBKRTradingBot:
         ledger: Optional[OrderLedger] = None,
         now_fn: Optional[Callable[[], datetime]] = None,
         notifier: Optional[TelegramNotifier] = None,
+        news_fetcher: Optional[Callable[[list[str]], list[dict]]] = None,
     ):
         errors = cfg.validate()
         if errors:
@@ -179,6 +180,14 @@ class IBKRTradingBot:
             if notifier is not None
             else TelegramNotifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
         )
+        self._news_fetcher = news_fetcher or news_feed.fetch_yahoo_rss_news
+        self.news_dir: Path = cfg.log_dir / "news"
+        self.news_ai_dir: Path = cfg.log_dir / "news_ai"
+        self._news_seen: Optional[news_log.SeenIds] = None
+        self._last_news_poll_at: Optional[datetime] = None
+        self._last_symbol_stats: dict[str, dict] = {}
+        self._last_regime_detail: dict = {}
+        self._last_signals: dict[str, str] = {}
         self._online_announced: bool = False
         self._disconnected_since: Optional[datetime] = None
         self._closed_cycles_streak: int = 0
@@ -246,13 +255,131 @@ class IBKRTradingBot:
             reason=reason,
         )
 
+    def _parse_utc(self, raw: Optional[str]) -> Optional[datetime]:
+        if not raw or not isinstance(raw, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.strip())
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    def _is_quiet(self) -> bool:
+        until = self._parse_utc(self.state.quiet_until_utc)
+        if until is None:
+            return False
+        now = self._now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+        if now < until:
+            return True
+        self.state.quiet_until_utc = None
+        return False
+
+    def _canonical(self, symbol: str) -> str:
+        clean = str(symbol or "").strip().upper().replace("-", ".")
+        return company_info.canonical_symbol(clean) or clean
+
+    def _current_positions_for_command(self) -> dict[str, dict]:
+        if self.broker.transport.is_connected():
+            try:
+                return dict(self.broker.get_open_positions() or {})
+            except Exception:
+                pass
+        prev = SnapshotPublisher.read(self.cfg.snapshot_path)
+        if isinstance(prev, dict) and isinstance(prev.get("positions"), dict):
+            return dict(prev["positions"])
+        return {}
+
+    def _execute_confirmed_action(self, pending: dict) -> None:
+        action = str(pending.get("action") or "").lower()
+        sym = str(pending.get("symbol") or "").upper()
+        if not self.cfg.orders_allowed():
+            self.notifier.send(
+                "Onay reddedildi: Bot salt okunur modda (IBKR_READ_ONLY=true)."
+            )
+            return
+        if not (self.broker.transport.is_connected() and self.broker.readiness.connected):
+            self.notifier.send(
+                "Onay reddedildi: IB Gateway bağlantısı yok. Yeniden giriş için /ekran yazabilirsiniz."
+            )
+            return
+        if not self.broker.is_market_open():
+            self.notifier.send(
+                "Onay reddedildi: ABD borsası şu an kapalı; piyasa açıkken tekrar deneyin."
+            )
+            return
+
+        today = self._market_today()
+        if action == "sat" and sym:
+            positions = self.broker.get_open_positions()
+            if sym not in positions:
+                self.notifier.send(f"Satış yapılmadı: {sym} artık açık pozisyonlarda değil.")
+                return
+            pos = positions[sym]
+            try:
+                res = self.broker.close_position(sym)
+                if res is None:
+                    self.notifier.send(f"Satış yapılmadı: {sym} pozisyonu bulunamadı.")
+                    return
+                self.same_day_guard.record_exit(sym, today)
+                self._journal(
+                    action="MANUAL_SELL",
+                    symbol=sym,
+                    reason="Telegram /sat + /onayla manuel pozisyon kapatma",
+                    qty=res.qty,
+                    price=float(pos.get("current_price", 0.0)) or None,
+                    order_ref=res.order_ref,
+                    order_id=res.order_id,
+                )
+                self._save_state()
+            except Exception as exc:
+                self.notifier.send(f"Manuel satış hatası ({sym}): {type(exc).__name__}: {exc}")
+        elif action == "acil_nakit":
+            self.broker.readiness.manual_pause = True
+            self.state.manual_pause = True
+            self.state.paused_reason = "Telegram /acil_nakit"
+            try:
+                results = self.broker.close_all_positions()
+                for res in results:
+                    self.same_day_guard.record_exit(res.symbol, today)
+                    self._journal(
+                        action="EMERGENCY_EXIT",
+                        symbol=res.symbol,
+                        reason="Telegram /acil_nakit + /onayla acil nakit çıkışı",
+                        qty=res.qty,
+                        order_ref=res.order_ref,
+                        order_id=res.order_id,
+                    )
+                self._save_state()
+                self.notifier.send(
+                    f"ACİL NAKİT TAMAMLANDI: {len(results)} pozisyon kapatma emri gönderildi ve yeni alımlar duraklatıldı."
+                )
+            except Exception as exc:
+                self._save_state()
+                self.notifier.send(f"Acil nakit hatası: {type(exc).__name__}: {exc}")
+
     def _drain_commands(self) -> None:
+        now = self._now()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+
         for item in self.command_queue.drain_matching():
-            cmd = item.get("command")
+            cmd = str(item.get("command") or "").strip().lower()
+            args = item.get("args") if isinstance(item.get("args"), dict) else {}
+            created_at = self._parse_utc(item.get("created_at"))
+            stale_cmd = created_at is None or (now - created_at).total_seconds() > 300.0
+
             if cmd in ("pause", "durdur"):
                 self.broker.readiness.manual_pause = True
                 self.state.manual_pause = True
-                self.state.paused_reason = str(item.get("args", {}).get("reason", "manual command"))
+                self.state.paused_reason = str(args.get("reason", "manual command"))
                 self._save_state()
                 logger.warning("[!] Manual pause enabled via command queue.")
             elif cmd in ("resume", "devam", "baslat"):
@@ -261,6 +388,98 @@ class IBKRTradingBot:
                 self.state.paused_reason = ""
                 self._save_state()
                 logger.info("[OK] Manual pause cleared via command queue.")
+            elif cmd == "engelle":
+                sym = self._canonical(args.get("symbol", ""))
+                if not sym:
+                    continue
+                if sym not in self.state.blocklist:
+                    self.state.blocklist = sorted(set(self.state.blocklist) | {sym})
+                    self._save_state()
+                self.notifier.send(f"{sym} engelli listesine eklendi (yeni alım yapılmayacak).")
+            elif cmd == "izin":
+                sym = self._canonical(args.get("symbol", ""))
+                if not sym:
+                    continue
+                if sym in self.state.blocklist:
+                    self.state.blocklist = sorted(s for s in self.state.blocklist if s != sym)
+                    self._save_state()
+                    self.notifier.send(f"{sym} engelli listesinden çıkarıldı.")
+                else:
+                    self.notifier.send(f"{sym} zaten engelli listesinde değildi.")
+            elif cmd == "sessiz":
+                try:
+                    hours = max(1, min(168, int(args.get("hours", 12))))
+                except (TypeError, ValueError):
+                    hours = 12
+                until = now + timedelta(hours=hours)
+                self.state.quiet_until_utc = until.isoformat()
+                self._save_state()
+                self.notifier.send(
+                    f"Sessiz mod açıldı ({hours} saat). Rutin piyasa/rapor mesajları susturuldu; kritik uyarılar ve işlem bildirimleri açık kalır."
+                )
+            elif cmd == "sesli":
+                self.state.quiet_until_utc = None
+                self._save_state()
+                self.notifier.send("Sessiz mod kapatıldı; tüm bildirimler yeniden aktif.")
+            elif cmd == "iptal":
+                had = self.state.pending_confirm is not None
+                self.state.pending_confirm = None
+                self._save_state()
+                self.notifier.send(
+                    "Bekleyen onay iptal edildi." if had else "Zaten bekleyen bir onay yoktu."
+                )
+            elif cmd == "sat":
+                if stale_cmd:
+                    self.notifier.send("Eski tarihli /sat komutu güvenlik nedeniyle yok sayıldı.")
+                    continue
+                sym = self._canonical(args.get("symbol", ""))
+                positions = self._current_positions_for_command()
+                if not sym or sym not in positions:
+                    self.notifier.send(f"Satış başlatılamadı: {sym or '?'} açık pozisyonlarda bulunamadı.")
+                    continue
+                qty = float(positions[sym].get("qty", 0.0))
+                self.state.pending_confirm = {
+                    "action": "sat",
+                    "symbol": sym,
+                    "created_at": now.isoformat(),
+                    "expires_at": (now + timedelta(seconds=300)).isoformat(),
+                }
+                self._save_state()
+                self.notifier.send(
+                    f"ONAY GEREKLİ: {sym} ({qty:g} adet) pozisyonu piyasa emriyle kapatılacak.\n"
+                    f"5 dakika içinde onaylamak için /onayla, vazgeçmek için /iptal yazın."
+                )
+            elif cmd == "acil_nakit":
+                if stale_cmd:
+                    self.notifier.send("Eski tarihli /acil_nakit komutu güvenlik nedeniyle yok sayıldı.")
+                    continue
+                positions = self._current_positions_for_command()
+                self.state.pending_confirm = {
+                    "action": "acil_nakit",
+                    "symbol": None,
+                    "created_at": now.isoformat(),
+                    "expires_at": (now + timedelta(seconds=300)).isoformat(),
+                }
+                self._save_state()
+                self.notifier.send(
+                    f"ACİL NAKİT ONAYI GEREKLİ: {len(positions)} açık pozisyon kapatılacak ve yeni alımlar duraklatılacak.\n"
+                    f"5 dakika içinde onaylamak için /onayla, vazgeçmek için /iptal yazın."
+                )
+            elif cmd == "onayla":
+                pending = self.state.pending_confirm
+                self.state.pending_confirm = None
+                self._save_state()
+                if stale_cmd:
+                    self.notifier.send("Eski tarihli /onayla komutu güvenlik nedeniyle yok sayıldı.")
+                    continue
+                if not isinstance(pending, dict):
+                    self.notifier.send("Bekleyen onay işlemi yok.")
+                    continue
+                exp = self._parse_utc(pending.get("expires_at"))
+                if exp is None or now > exp:
+                    self.notifier.send("Bekleyen onayın 5 dakikalık süresi doldu; komutu yeniden verin.")
+                    continue
+                self._execute_confirmed_action(pending)
 
     # ------------------------------------------------------------------
     # Stop cooldown & protective stop audit / restoration / consolidation
@@ -850,6 +1069,7 @@ class IBKRTradingBot:
         report.regime_on = regime
         if regime is not None:
             self.state.regime_on = regime
+        self._update_analytics(frames)
 
         # Audit / restore / consolidate protective stops before trading sleeves
         self._audit_protective_stops(
@@ -985,6 +1205,37 @@ class IBKRTradingBot:
                         except (ReadOnlyModeError, BrokerError, ValueError) as exc:
                             report.errors.append(f"PARK_BUY {park_sym}: {exc}")
 
+    def _update_analytics(self, frames: Dict[str, object]) -> None:
+        """Compute per-symbol peer stats and SPY regime detail from already-fetched bars (zero extra broker calls)."""
+        try:
+            for sym, df in frames.items():
+                st = peer_compare.compute_stats(sym, df)
+                self._last_symbol_stats[sym] = {
+                    "bars": st.bars,
+                    "last_date": st.last_date.isoformat() if st.last_date else None,
+                    "ret_1m": round(st.ret_1m, 4) if st.ret_1m is not None else None,
+                    "ret_3m": round(st.ret_3m, 4) if st.ret_3m is not None else None,
+                    "ret_12m": round(st.ret_12m, 4) if st.ret_12m is not None else None,
+                    "momentum": round(st.momentum, 4) if st.momentum is not None else None,
+                    "sma200_dist": round(st.sma200_dist, 4) if st.sma200_dist is not None else None,
+                }
+            spy_df = frames.get(REGIME_SYMBOL)
+            if spy_df is not None and not getattr(spy_df, "empty", True) and "close" in spy_df.columns:
+                closes = spy_df["close"].dropna().astype(float)
+                if not closes.empty:
+                    last_px = float(closes.iloc[-1])
+                    sma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else None
+                    dist_pct = ((last_px / sma200) - 1.0) * 100.0 if (sma200 and sma200 > 0) else None
+                    self._last_regime_detail = {
+                        "symbol": REGIME_SYMBOL,
+                        "close": round(last_px, 2),
+                        "sma200": round(sma200, 2) if sma200 is not None else None,
+                        "dist_pct": round(dist_pct, 2) if dist_pct is not None else None,
+                        "risk_on": self.state.regime_on,
+                    }
+        except Exception:
+            pass
+
     def _run_single_strategy_cycle(
         self,
         *,
@@ -1000,11 +1251,13 @@ class IBKRTradingBot:
             positions=positions, open_orders=open_orders, market_open=report.market_open, report=report
         )
 
+        frames: Dict[str, object] = {}
         for symbol in self.cfg.symbols:
             try:
                 df = self.broker.get_historical_bars(symbol, timeframe=self.cfg.timeframe, limit=BARS_LIMIT)
                 if df is None or df.empty:
                     continue
+                frames[symbol] = df
             except Exception as exc:
                 report.errors.append(f"bars {symbol}: {exc}")
                 continue
@@ -1041,6 +1294,7 @@ class IBKRTradingBot:
                     report=report,
                     reason=f"Strategy {self.cfg.strategy_name} BUY signal",
                 )
+        self._update_analytics(frames)
 
     def run_once(self) -> CycleReport:
         """Execute one deterministic reconciliation + protection + strategy + snapshot cycle."""
@@ -1091,6 +1345,36 @@ class IBKRTradingBot:
                 report=report,
             )
 
+        if report.signals:
+            self._last_signals = dict(report.signals)
+        session = self.broker.get_session(today)
+        session_dict = (
+            {
+                "day": session.day.isoformat(),
+                "open_et": session.open_et,
+                "close_et": session.close_et,
+                "is_trading_day": session.is_trading_day,
+                "is_early_close": session.is_early_close,
+            }
+            if session is not None
+            else None
+        )
+        config_summary = {
+            "strategy": self.cfg.strategy_name,
+            "portfolio_top_k": self.cfg.portfolio_top_k,
+            "portfolio_max_per_sector": self.cfg.portfolio_max_per_sector,
+            "portfolio_entry_trend_sma": self.cfg.portfolio_entry_trend_sma,
+            "portfolio_stop_cooldown_days": self.cfg.portfolio_stop_cooldown_days,
+            "cash_per_trade_percent": self.cfg.cash_per_trade_percent,
+            "disaster_stop_percent": self.cfg.disaster_stop_percent,
+            "max_daily_loss_percent": self.cfg.max_daily_loss_percent,
+            "cash_parking_symbol": self.cfg.cash_parking_symbol,
+            "cash_parking_min_pct": self.cfg.cash_parking_min_pct,
+            "news_enabled": self.cfg.news_enabled,
+            "news_ai_veto_enabled": self.cfg.news_ai_veto_enabled,
+            "news_ai_tighten_stop_enabled": self.cfg.news_ai_tighten_stop_enabled,
+        }
+
         ready_after, reasons_after = self.broker.readiness.can_place_new_orders(self._now())
         report.ready_for_new_orders = ready_after
         report.blocking_reasons = list(reasons_after)
@@ -1116,6 +1400,15 @@ class IBKRTradingBot:
             extra={
                 "strategy": self.cfg.strategy_name,
                 "market_open": market_open,
+                "session": session_dict,
+                "signals": dict(self._last_signals),
+                "regime_detail": dict(self._last_regime_detail),
+                "rebalance": self.state.rebalance,
+                "blocklist": list(self.state.blocklist),
+                "quiet_until_utc": self.state.quiet_until_utc,
+                "pending_confirm": self.state.pending_confirm,
+                "symbol_stats": dict(self._last_symbol_stats),
+                "config_summary": config_summary,
                 "circuit_breaker_tripped": tripped,
                 "stop_cooldowns": dict(self.state.stop_cooldowns),
                 "last_cycle_errors": report.errors[-5:],
@@ -1140,6 +1433,8 @@ class IBKRTradingBot:
             positions=positions,
             open_orders=open_orders,
         )
+        self._maybe_send_period_reports(today=today, acct=acct, positions=positions)
+        self._poll_news(positions=positions, today=today, market_open=market_open)
         self._save_state()
         return report
 
@@ -1211,13 +1506,14 @@ class IBKRTradingBot:
         if market_open:
             self._closed_cycles_streak = 0
             if self.state.last_open_announce_day != today_iso:
-                self.notifier.notify_market_opened(
-                    mode=self.cfg.mode_label,
-                    account_masked=mask_account(self.cfg.account),
-                    equity=float(acct.get("equity", 0.0)),
-                    regime_on=self.state.regime_on,
-                    pos_count=len(positions),
-                )
+                if not self._is_quiet():
+                    self.notifier.notify_market_opened(
+                        mode=self.cfg.mode_label,
+                        account_masked=mask_account(self.cfg.account),
+                        equity=float(acct.get("equity", 0.0)),
+                        regime_on=self.state.regime_on,
+                        pos_count=len(positions),
+                    )
                 self.state.last_open_announce_day = today_iso
             return
 
@@ -1234,17 +1530,195 @@ class IBKRTradingBot:
                 self._closed_cycles_streak >= CLOSE_CONFIRM_CYCLES
                 and self.state.last_close_announce_day != today_iso
             ):
-                self.notifier.notify_market_closed(
-                    mode=self.cfg.mode_label,
-                    account_masked=mask_account(self.cfg.account),
-                    equity=float(acct.get("equity", 0.0)),
-                    spendable_usd=float(acct.get("spendable_usd", 0.0)),
-                    pos_count=len(positions),
-                    order_count=len(open_orders),
-                )
+                if not self._is_quiet():
+                    self.notifier.notify_market_closed(
+                        mode=self.cfg.mode_label,
+                        account_masked=mask_account(self.cfg.account),
+                        equity=float(acct.get("equity", 0.0)),
+                        spendable_usd=float(acct.get("spendable_usd", 0.0)),
+                        pos_count=len(positions),
+                        order_count=len(open_orders),
+                    )
                 self.state.last_close_announce_day = today_iso
         else:
             self._closed_cycles_streak = 0
+
+    def _next_trading_day(self, today: date) -> Optional[date]:
+        for offset in range(1, 11):
+            cand = today + timedelta(days=offset)
+            sess = self.broker.get_session(cand)
+            if sess is not None and sess.is_trading_day:
+                return cand
+        return None
+
+    def _maybe_send_period_reports(self, *, today: date, acct: dict, positions: dict) -> None:
+        """Send automatic weekly/monthly profit reports after market close on last trading day."""
+        try:
+            if self.state.last_close_announce_day != today.isoformat():
+                return
+            next_day = self._next_trading_day(today)
+            if next_day is None:
+                return
+
+            checks: list[tuple[str, str, str]] = []
+            if profit_report.is_last_trading_day_of_week(today, next_day):
+                iso = today.isocalendar()
+                w_key = f"{iso[0]}-W{iso[1]:02d}"
+                if self.state.last_weekly_report_key != w_key:
+                    checks.append(("hafta", "last_weekly_report_key", w_key))
+            if profit_report.is_last_trading_day_of_month(today, next_day):
+                m_key = f"{today.year:04d}-{today.month:02d}"
+                if self.state.last_monthly_report_key != m_key:
+                    checks.append(("ay", "last_monthly_report_key", m_key))
+            if not checks:
+                return
+
+            points = profit_report.load_equity_points(self.cfg.equity_history_path)
+            summary = profit_report.compute_profit_summary(
+                points, current_equity=float(acct.get("equity", 0.0)), today=today
+            )
+            quiet = self._is_quiet()
+            for kind, attr, key in checks:
+                if not quiet:
+                    txt = profit_report.format_period_report(
+                        kind,
+                        summary,
+                        mode=self.cfg.mode_label,
+                        account_masked=mask_account(self.cfg.account),
+                        pos_count=len(positions),
+                    )
+                    self.notifier.notify_period_report(text=txt)
+                setattr(self.state, attr, key)
+        except Exception as exc:
+            logger.warning(f"[WARN] Period report skipped: {type(exc).__name__}")
+
+    def _poll_news(self, *, positions: dict, today: date, market_open: bool) -> None:
+        """Poll held-stock headlines, log JSONL, alert Telegram, and apply Level 2-3 shield (fail-open)."""
+        try:
+            if not self.cfg.news_enabled:
+                return
+            now = self._now()
+            if (
+                self._last_news_poll_at is not None
+                and (now - self._last_news_poll_at).total_seconds() < self.cfg.news_poll_seconds
+            ):
+                return
+            self._last_news_poll_at = now
+
+            etf_sleeve = next((s for s in self.sleeves if s.kind == "signal"), None)
+            skip = {str(s).upper() for s in etf_sleeve.symbols} if etf_sleeve is not None else set()
+            if self._park_symbol():
+                skip.add(self._park_symbol())
+            held_stocks = [
+                sym for sym in news_rules.stock_symbols(sorted(positions)) if sym not in skip
+            ]
+            if not held_stocks:
+                return
+
+            articles = self._news_fetcher(held_stocks) or []
+            if not articles:
+                return
+            if self._news_seen is None:
+                self._news_seen = news_log.SeenIds.load(directory=self.news_dir, now=now)
+
+            for article, sym in news_rules.tagged_pairs(articles, held_stocks):
+                art_id = article.get("id")
+                if self._news_seen.contains(art_id, sym):
+                    continue
+                classification = news_rules.classify(article.get("headline"), article.get("summary"))
+                relevant = news_rules.is_relevant(article, sym)
+                cats = [k for k, _label, _lvl in classification]
+                matched = news_rules.matched_phrases(
+                    news_rules.match_details(article.get("headline"), article.get("summary")),
+                    cats,
+                )
+                news_log.log_article(
+                    article,
+                    sym,
+                    classification,
+                    first_seen_at=now,
+                    directory=self.news_dir,
+                    relevant=relevant,
+                    matched=matched,
+                )
+                self._news_seen.add(art_id, sym)
+
+                level = news_rules.top_level([lvl for _, _, lvl in classification])
+                if not relevant or level is None:
+                    continue
+
+                if level == news_rules.LEVEL_KRITIK:
+                    decision = news_ai.analyze_article(
+                        sym,
+                        str(art_id or ""),
+                        str(article.get("headline") or ""),
+                        str(article.get("summary") or ""),
+                        cats,
+                        api_key=self.cfg.gemini_api_key,
+                        model=self.cfg.gemini_model,
+                    )
+                    news_ai.log_decision(decision, now=now, log_dir=self.news_ai_dir)
+                    if self.cfg.news_ai_veto_enabled and decision.action in (
+                        news_ai.ACTION_VETO,
+                        news_ai.ACTION_TIGHTEN,
+                    ):
+                        self.state.stop_cooldowns[sym] = today.isoformat()
+                    if (
+                        self.cfg.news_ai_tighten_stop_enabled
+                        and decision.action == news_ai.ACTION_TIGHTEN
+                        and self.cfg.orders_allowed()
+                        and market_open
+                        and sym in positions
+                    ):
+                        self._tighten_stop_for_news(sym, positions[sym], decision.summary_tr)
+                    self.notifier.notify_news_alert(
+                        mode=self.cfg.mode_label,
+                        account_masked=mask_account(self.cfg.account),
+                        symbol=sym,
+                        level=level,
+                        headline=str(article.get("headline") or ""),
+                        categories=cats,
+                        ai_decision=decision,
+                    )
+                elif level == news_rules.LEVEL_ONEMLI and not self._is_quiet():
+                    self.notifier.notify_news_alert(
+                        mode=self.cfg.mode_label,
+                        account_masked=mask_account(self.cfg.account),
+                        symbol=sym,
+                        level=level,
+                        headline=str(article.get("headline") or ""),
+                        categories=cats,
+                        ai_decision=None,
+                    )
+        except Exception as exc:
+            logger.warning(f"[WARN] News poll skipped: {type(exc).__name__}")
+
+    def _tighten_stop_for_news(self, sym: str, pos: dict, summary_tr: str) -> None:
+        try:
+            qty = float(pos.get("qty", 0.0))
+            cur_px = float(pos.get("current_price", 0.0)) or (self.broker.get_latest_price(sym) or 0.0)
+            if qty <= 0 or cur_px <= 0:
+                return
+            tight_stop = round(min(cur_px * 0.95, cur_px * 0.995), 2)
+            if tight_stop <= 0:
+                return
+            if not self.broker.cancel_orders_and_wait(sym):
+                return
+            if is_whole_qty(qty):
+                res = self.broker.submit_protective_stop(sym, int(round(qty)), tight_stop)
+            else:
+                res = self.broker.submit_day_stop(sym, floor_qty(qty), tight_stop)
+            self._journal(
+                action="NEWS_TIGHTEN_STOP",
+                symbol=sym,
+                reason=f"News AI Level-3 stop tightened (-5% @ ${tight_stop:.2f}): {summary_tr[:120]}",
+                qty=res.qty,
+                price=tight_stop,
+                order_ref=res.order_ref,
+                order_id=res.order_id,
+            )
+        except Exception as exc:
+            logger.warning(f"[WARN] News stop tighten failed for {sym}: {type(exc).__name__}")
 
     def _publish_disconnected_snapshot(self, error_text: str) -> None:
         uncertain_dicts = [

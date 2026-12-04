@@ -57,6 +57,10 @@ class BotState:
     last_open_announce_day: Optional[str] = None
     last_close_announce_day: Optional[str] = None
     disconnect_alert_sent: bool = False
+    quiet_until_utc: Optional[str] = None
+    last_weekly_report_key: Optional[str] = None
+    last_monthly_report_key: Optional[str] = None
+    pending_confirm: Optional[dict[str, Any]] = None
     updated_at: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -78,6 +82,10 @@ class BotState:
             "last_open_announce_day": self.last_open_announce_day,
             "last_close_announce_day": self.last_close_announce_day,
             "disconnect_alert_sent": bool(self.disconnect_alert_sent),
+            "quiet_until_utc": self.quiet_until_utc,
+            "last_weekly_report_key": self.last_weekly_report_key,
+            "last_monthly_report_key": self.last_monthly_report_key,
+            "pending_confirm": self.pending_confirm,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -122,5 +130,9 @@ class BotState:
             last_open_announce_day=raw.get("last_open_announce_day"),
             last_close_announce_day=raw.get("last_close_announce_day"),
             disconnect_alert_sent=bool(raw.get("disconnect_alert_sent", False)),
+            quiet_until_utc=raw.get("quiet_until_utc"),
+            last_weekly_report_key=raw.get("last_weekly_report_key"),
+            last_monthly_report_key=raw.get("last_monthly_report_key"),
+            pending_confirm=raw.get("pending_confirm") if isinstance(raw.get("pending_confirm"), dict) else None,
             updated_at=raw.get("updated_at"),
         )

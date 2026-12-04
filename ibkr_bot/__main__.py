@@ -30,6 +30,9 @@ def main() -> int:
     preview.add_argument("csv", help="CSV with date,close columns in ascending trading-date order")
     commands.add_parser("run-once", help="connect, reconcile, run one cycle, and publish masked snapshot")
     commands.add_parser("run", help="run continuous IBKR bot loop (Paper + Read-Only by default)")
+    dash = commands.add_parser("dashboard", help="run loopback-only web monitoring dashboard")
+    dash.add_argument("--host", default="127.0.0.1", help="loopback bind host (127.0.0.1 or localhost)")
+    dash.add_argument("--port", type=int, default=8766, help="bind port (default 8766)")
     args = parser.parse_args()
 
     try:
@@ -77,6 +80,13 @@ def main() -> int:
             cfg = Config.from_env()
             bot = IBKRTradingBot(cfg)
             bot.run_forever()
+        elif args.command == "dashboard":
+            from .dashboard import create_dashboard_server
+
+            cfg = Config.from_env()
+            server = create_dashboard_server(cfg, host=args.host, port=args.port)
+            print(f"[OK] IBKR Dashboard listening on http://{args.host}:{args.port} (loopback only)")
+            server.serve_forever()
         return 0
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"[ERR] {exc}", file=sys.stderr)

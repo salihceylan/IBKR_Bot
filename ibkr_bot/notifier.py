@@ -12,7 +12,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -237,6 +237,45 @@ class TelegramNotifier:
             "Durum güncellemeleri normale döndü, bot çevrimiçi çalışıyor.",
         ]
         return self.send("\n".join(lines))
+
+    def notify_news_alert(
+        self,
+        *,
+        mode: str,
+        account_masked: str,
+        symbol: str,
+        level: str,
+        headline: str,
+        categories: Sequence[str],
+        ai_decision: Any = None,
+    ) -> bool:
+        mode_up = (mode or "paper").upper()
+        cats = ", ".join(str(c) for c in (categories or ())) or "-"
+        clean_head = _sanitize_reason(headline, max_len=200)
+        lines = [
+            f"HABER [{level}] — IBKR {mode_up} [{account_masked}] | {symbol}",
+            f"Kategori: {cats}",
+            f"Başlık: {clean_head}",
+        ]
+        if ai_decision is not None:
+            score = getattr(ai_decision, "score", None)
+            action = getattr(ai_decision, "action", None)
+            source = getattr(ai_decision, "source", "rules")
+            summary_tr = getattr(ai_decision, "summary_tr", "")
+            act_map = {
+                "veto_buy": "20 gün alım vetosu",
+                "tighten_stop": "Stop daraltma + alım vetosu",
+                "none": "İzleme",
+            }
+            lines.append(
+                f"Kalkan ({source}): Puan {score} | Karar: {act_map.get(str(action), str(action))}"
+            )
+            if summary_tr:
+                lines.append(f"Özet: {_sanitize_reason(summary_tr, max_len=220)}")
+        return self.send("\n".join(lines))
+
+    def notify_period_report(self, *, text: str) -> bool:
+        return self.send(text)
 
 
 class SnapshotWatchdog:

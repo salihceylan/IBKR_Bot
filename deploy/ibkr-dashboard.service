@@ -1,0 +1,24 @@
+[Unit]
+Description=IBKR Bot Read-Only Web Dashboard (Loopback Only, Memory-Capped)
+After=network-online.target
+ConditionFileNotEmpty=/home/salihceylan/IBKR_bot/.env
+
+[Service]
+Type=simple
+User=salihceylan
+WorkingDirectory=/home/salihceylan/IBKR_bot
+EnvironmentFile=/home/salihceylan/IBKR_bot/.env
+ExecStart=/home/salihceylan/IBKR_bot/.venv/bin/python -m ibkr_bot dashboard --host 127.0.0.1 --port 8766
+Restart=on-failure
+RestartSec=10
+MemoryMax=64M
+OOMScoreAdjust=400
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/salihceylan/IBKR_bot/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
